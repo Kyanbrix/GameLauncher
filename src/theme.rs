@@ -21,6 +21,8 @@ pub fn title_font(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);
+    // As in Windows. The default is too short for many people.
+    ctx.options_mut(|options| options.input_options.max_double_click_delay = 0.5);
     ctx.all_styles_mut(|style| {
         style.spacing.button_padding = vec2(14.0, 6.0);
         for font in style.text_styles.values_mut() {

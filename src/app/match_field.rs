@@ -102,6 +102,10 @@ impl MatchField {
         if !started {
             return None;
         }
+        if matches!(self.change, MatchChange::Use(_)) {
+            // It is no longer listed.
+            self.change = MatchChange::Keep;
+        }
         let text = self.text.trim().to_owned();
         self.search = Search::Running(text.clone());
         Some(text)

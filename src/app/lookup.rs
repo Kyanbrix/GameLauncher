@@ -25,6 +25,7 @@ impl App {
         // This also ends the previous thread.
         self.lookups = None;
         self.retry_at = None;
+        self.lookup_problem = None;
         if !self.goes_online {
             return;
         }
@@ -115,6 +116,7 @@ impl App {
     pub(super) fn handle_reply(&mut self, reply: Reply) {
         match reply {
             Reply::Found { exe, name, info } => {
+                self.lookup_problem = None;
                 // The app may have updated itself in the meantime.
                 let Some(game) = self.find_same_app(&exe) else {
                     return;
@@ -132,6 +134,9 @@ impl App {
                 }
             }
             Reply::Candidates { text, games } => {
+                if games.is_ok() {
+                    self.lookup_problem = None;
+                }
                 if let Some(Dialog::EditGame { game_match, .. }) = &mut self.dialog {
                     game_match.receive(&text, games);
                 }
@@ -143,14 +148,24 @@ impl App {
                 }
             }
             Reply::Failed(problem) => {
-                if matches!(self.tab, Tab::Admin) {
-                    self.report_problem(problem.to_string());
+                if problem.concerns_everything() {
+                    self.lookup_problem = Some(problem);
+                    self.report_lookup_problem();
                 }
-                if problem == Problem::Unreachable {
+                if problem != Problem::KeyRefused {
                     let now = self.ctx.input(|input| input.time);
                     self.retry_at = Some(now + RETRY_AFTER);
                 }
             }
+        }
+    }
+
+    /// Only the admin can do something about it.
+    pub(super) fn report_lookup_problem(&mut self) {
+        if let Some(problem) = self.lookup_problem
+            && matches!(self.tab, Tab::Admin)
+        {
+            self.report_problem(problem.to_string());
         }
     }
 

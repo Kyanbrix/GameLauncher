@@ -10,11 +10,12 @@ use std::{
 };
 
 use eframe::egui;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use ureq::{
     Agent,
     http::Response,
-    tls::{TlsConfig, TlsProvider},
+    tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
 use crate::{
@@ -54,12 +55,25 @@ impl Key {
 pub enum Problem {
     KeyRefused,
     Unreachable,
+    /// This one answer made no sense.
+    Confusing,
+}
+
+impl Problem {
+    /// Whether other requests would fail as well.
+    pub fn concerns_everything(self) -> bool {
+        match self {
+            Self::KeyRefused | Self::Unreachable => true,
+            Self::Confusing => false,
+        }
+    }
 }
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::KeyRefused => "IGDB did not accept the key. Check it under IGDB key.",
+            Self::Confusing => "IGDB's answer could not be understood. Try another name.",
             Self::Unreachable => {
                 "IGDB could not be reached. Information about apps will be filled in later."
             }
@@ -131,7 +145,7 @@ pub fn start(
             };
             let mut failed = false;
             client.answer(request, &folder, &mut |reply| {
-                failed |= matches!(reply, Reply::Failed(_));
+                failed |= matches!(reply, Reply::Failed(problem) if problem.concerns_everything());
                 // Sending only fails when nobody is interested any more.
                 let _ = reply_sender.send(reply);
                 ctx.request_repaint();
@@ -188,15 +202,18 @@ struct Token {
 
 impl Client {
     fn new(key: Key, servers: Servers) -> Self {
-        let provider = if cfg!(windows) {
-            TlsProvider::NativeTls
+        let tls = TlsConfig::builder();
+        let tls = if cfg!(windows) {
+            // Virus scanners and company networks add their own certificates to Windows.
+            tls.provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
         } else {
-            TlsProvider::Rustls
+            tls.provider(TlsProvider::Rustls)
         };
         let config = Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
-            .tls_config(TlsConfig::builder().provider(provider).build());
+            .tls_config(tls.build());
         Self {
             agent: config.build().into(),
             key,
@@ -259,7 +276,7 @@ impl Client {
             self.last_request = Some(Instant::now());
             match read(answer)? {
                 (200, content) => {
-                    return parse_games(&content).map_err(|_| Problem::Unreachable);
+                    return parse_games(&content).map_err(|_| Problem::Confusing);
                 }
                 (401, _) => {
                     self.token = None;
@@ -272,7 +289,8 @@ impl Client {
                     was_too_fast = true;
                     thread::sleep(Duration::from_secs(1));
                 }
-                _ => return Err(Problem::Unreachable),
+                (403 | 429, _) => return Err(Problem::Unreachable),
+                _ => return Err(Problem::Confusing),
             }
         }
     }
@@ -333,63 +351,93 @@ struct Candidate {
 struct Answer {
     id: u64,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     url: String,
+    #[serde(default, deserialize_with = "lenient")]
     first_release_date: Option<i64>,
-    #[serde(default)]
-    total_rating_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
+    total_rating_count: f64,
+    #[serde(default, deserialize_with = "lenient_list")]
     alternative_names: Vec<Named>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     genres: Vec<Named>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     platforms: Vec<Named>,
+    #[serde(default, deserialize_with = "lenient")]
     cover: Option<Picture>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     artworks: Vec<Picture>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     screenshots: Vec<Picture>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     involved_companies: Vec<Involvement>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     websites: Vec<Website>,
 }
 
 #[derive(Deserialize)]
 struct Named {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     name: String,
 }
 
 #[derive(Deserialize)]
 struct Picture {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     image_id: String,
 }
 
 #[derive(Deserialize)]
 struct Involvement {
+    #[serde(default, deserialize_with = "lenient")]
     company: Option<Named>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     developer: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     publisher: bool,
 }
 
 #[derive(Deserialize)]
 struct Website {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     url: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "lenient")]
     kind: Option<WebsiteKind>,
 }
 
 #[derive(Deserialize)]
 struct WebsiteKind {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "lenient")]
     name: String,
+}
+
+/// Treats a value that makes no sense like a missing one.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Leaves out the entries that make no sense.
+fn lenient_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let values: Vec<Value> = lenient(deserializer)?;
+    Ok(understood(values))
+}
+
+fn understood<T: DeserializeOwned>(values: Vec<Value>) -> Vec<T> {
+    let values = values.into_iter();
+    values
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect()
 }
 
 fn search_query(text: &str) -> String {
@@ -399,7 +447,7 @@ fn search_query(text: &str) -> String {
 }
 
 fn parse_games(json: &[u8]) -> serde_json::Result<Vec<Candidate>> {
-    let answers: Vec<Answer> = serde_json::from_slice(json)?;
+    let answers: Vec<Answer> = understood(serde_json::from_slice(json)?);
     Ok(answers.into_iter().map(Candidate::from).collect())
 }
 
@@ -441,7 +489,7 @@ impl From<Answer> for Candidate {
                 gallery,
             },
             other_names: names(answer.alternative_names),
-            ratings: answer.total_rating_count,
+            ratings: answer.total_rating_count as u64,
         }
     }
 }
@@ -487,7 +535,8 @@ fn best_match(name: &str, candidates: Vec<Candidate>) -> Option<GameInfo> {
         names.any(|other| simplified(other) == name)
     };
     let matches = candidates.into_iter().filter(is_match);
-    let best = matches.max_by_key(|candidate| candidate.ratings)?;
+    // Of several equal ones, this finds the last, but IGDB lists the best result first.
+    let best = matches.rev().max_by_key(|candidate| candidate.ratings)?;
     Some(best.info)
 }
 
@@ -566,6 +615,41 @@ mod tests {
             ..GameInfo::default()
         };
         assert_eq!(games[0].info, expected);
+    }
+
+    #[test]
+    fn odd_parts_of_an_answer_are_left_out() {
+        let json = r#"[
+            {"id": 1},
+            7,
+            {"id": 2, "name": "Doom", "summary": null, "url": 5, "genres": null,
+             "total_rating_count": 3.0, "first_release_date": "1993", "cover": 12,
+             "platforms": [6, {"id": 6, "name": "PC"}, {"name": null}],
+             "screenshots": [{"image_id": null}, {"image_id": "sc1"}],
+             "involved_companies": [
+                 {"company": 3, "developer": true},
+                 {"company": {"name": "Maker"}, "developer": true, "publisher": null}
+             ],
+             "websites": [{"url": "https://example.com", "type": 1}]}
+        ]"#;
+        let mut games = parse_games(json.as_bytes()).unwrap();
+        assert_eq!(games.len(), 1);
+        let game = games.remove(0);
+        assert_eq!(game.ratings, 3);
+        let expected = GameInfo {
+            id: 2,
+            name: "Doom".into(),
+            developers: vec!["Maker".into()],
+            platforms: vec!["PC".into()],
+            links: vec![Link {
+                name: "Website".into(),
+                url: "https://example.com".into(),
+            }],
+            banner: Some("sc1".into()),
+            gallery: vec!["sc1".into()],
+            ..GameInfo::default()
+        };
+        assert_eq!(game.info, expected);
     }
 
     #[test]
@@ -650,6 +734,11 @@ mod tests {
             candidate("Doom", &[], 20),
         ];
         assert_eq!(best_match("Doom", games).unwrap().id, 900);
+
+        // IGDB lists the best result first.
+        let mut games = vec![candidate("Doom", &[], 0), candidate("Doom", &[], 0)];
+        games[0].info.id = 1;
+        assert_eq!(best_match("Doom", games).unwrap().id, 1);
     }
 
     const TOKEN: &str = r#"{"access_token": "secret-token", "expires_in": 5000000}"#;
@@ -812,6 +901,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_problem_with_the_connection_or_key_stops_other_lookups() {
+        assert!(Problem::KeyRefused.concerns_everything());
+        assert!(Problem::Unreachable.concerns_everything());
+        assert!(!Problem::Confusing.concerns_everything());
+    }
+
+    #[test]
+    fn a_name_igdb_cannot_handle_is_not_a_lost_connection() {
+        for status in [400, 500] {
+            let (servers, _) = server(vec![text(200, TOKEN), text(status, "{}")]);
+            let (_dir, replies) = ask(servers, find_doom());
+            assert!(matches!(&replies[..], [Reply::Failed(Problem::Confusing)]));
+        }
+    }
+
+    #[test]
     fn no_connection_is_reported() {
         let closed = "http://127.0.0.1:1".to_owned();
         let servers = Servers {
@@ -826,14 +931,12 @@ mod tests {
         ));
     }
 
+    /// Other apps can still be looked up after that.
     #[test]
     fn an_answer_that_makes_no_sense_is_reported() {
         let (servers, _) = server(vec![text(200, TOKEN), text(200, "<html>Sorry</html>")]);
         let (_dir, replies) = ask(servers, find_doom());
-        assert!(matches!(
-            &replies[..],
-            [Reply::Failed(Problem::Unreachable)]
-        ));
+        assert!(matches!(&replies[..], [Reply::Failed(Problem::Confusing)]));
     }
 
     #[test]

@@ -311,21 +311,50 @@ fn the_second_click_of_a_double_click_presses_nothing_on_the_page() {
     let name = *tiles
         .next()
         .unwrap_or_else(|| panic!("no app is at {remove}"));
-    for _ in 0..2 {
-        for pressed in [true, false] {
-            harness.event(egui::Event::PointerMoved(remove));
-            harness.event(egui::Event::PointerButton {
-                pos: remove,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-            harness.step();
+    // How many frames of 50 ms go by before the second click, and during it.
+    for (before, during) in [(1, 1), (4, 3), (8, 4)] {
+        for (pressed, frames) in [(true, 1), (false, before), (true, during), (false, 10)] {
+            press(&mut harness, remove, pressed);
+            harness.run_steps(frames);
         }
+        assert!(!is_shown(&harness, "Remove app"), "{before} {during}");
+        harness.get_by_label_contains(&format!("Could not start {name}"));
+        click(&mut harness, "Back to library");
+        harness.state_mut().status = None;
     }
+}
+
+/// Presses or releases the mouse button.
+fn press(harness: &mut Harness<'_, App>, pos: egui::Pos2, pressed: bool) {
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    });
+}
+
+#[test]
+fn cancelling_the_file_picker_keeps_the_page_open() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    open_page(&mut harness, "Doom");
+    let (sender, receiver) = mpsc::channel();
+    harness.state_mut().picker = Some(receiver);
+    sender.send(Vec::new()).unwrap();
     harness.run();
-    assert!(!is_shown(&harness, "Remove app"));
-    harness.get_by_label_contains(&format!("Could not start {name}"));
+    harness.get_by_label("Play Doom");
+}
+
+#[test]
+fn a_quick_click_on_something_else_is_not_a_double_click() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    harness.get_by_label("Select Doom").click();
+    harness.run_steps(2);
+    harness.get_by_label("Back to library").click();
+    harness.run();
+    harness.get_by_label("Select Doom");
+    assert!(harness.query_by_label_contains("Could not start").is_none());
 }
 
 #[test]
@@ -1365,6 +1394,35 @@ fn connection_problems_are_only_shown_in_admin() {
 }
 
 #[test]
+fn admin_shows_a_problem_that_came_up_before() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    let _requests = listen(&mut harness);
+    open_page(&mut harness, "Doom");
+    harness.get_by_label("Looking for information…");
+    reply(&mut harness, Reply::Failed(Problem::KeyRefused));
+    assert!(!is_shown(&harness, "Looking for information…"));
+    let problem = "IGDB did not accept the key. Check it under IGDB key.";
+    assert!(!is_shown(&harness, problem));
+    unlock(&dir, &mut harness);
+    harness.get_by_label(problem);
+
+    // It is over as soon as something works.
+    found(&mut harness, exe("Doom"), "Doom", None);
+    click(&mut harness, "Apps");
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD]);
+    assert!(!is_shown(&harness, problem));
+}
+
+#[test]
+fn one_confusing_answer_is_not_shown_as_a_problem() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    reply(&mut harness, Reply::Failed(Problem::Confusing));
+    assert!(harness.query_by_label_contains("IGDB's").is_none());
+    assert!(harness.state().retry_at.is_some());
+}
+
+#[test]
 fn lookups_are_tried_again_later() {
     let (_dir, mut harness) = launcher(&["Doom"]);
     let requests = listen(&mut harness);
@@ -1731,6 +1789,25 @@ fn a_name_edited_in_the_same_dialog_wins() {
     click(&mut harness, "DOOM (2016)");
     click(&mut harness, "Save changes");
     assert_eq!(saved_game(&dir, "My Doom").lookup.info().unwrap().id, 2);
+}
+
+#[test]
+fn a_name_that_arrives_during_editing_is_kept() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click_on_page(&mut harness, "Edit");
+    found(&mut harness, exe("Doom"), "Doom", Some(doom(2, 2016)));
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_names(&dir), ["DOOM"]);
+}
+
+#[test]
+fn a_choice_is_forgotten_when_it_is_no_longer_listed() {
+    let (dir, mut harness, requests) = with_wrong_match();
+    search(&mut harness, &requests, vec![doom(2, 2016)]);
+    click(&mut harness, "DOOM (2016)");
+    search(&mut harness, &requests, vec![doom(3, 2020)]);
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_game(&dir, "DOOM").lookup.info(), Some(&doom(1, 1993)));
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::{
 
 use eframe::egui::{
     self, Align, Button, Color32, ColorImage, CursorIcon, FontId, Frame, Image, Label, Layout,
-    Link, Mesh, PointerButton, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    Link, Mesh, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use image::{DynamicImage, RgbaImage};
@@ -45,6 +45,10 @@ const LABEL_WIDTH: f32 = 122.0;
 pub struct Page {
     pub exe: PathBuf,
     opened_at: f64,
+    /// Where and when the last click of the series that opened the page ended.
+    opening_click: Option<(Pos2, f64)>,
+    /// Whether the mouse button was last pressed as part of that series.
+    repeats_opening_click: bool,
     /// The IDs of its pictures, as far as they have been downloaded.
     banner: Option<String>,
     gallery: Vec<String>,
@@ -81,6 +85,8 @@ impl Page {
         Self {
             exe,
             opened_at,
+            opening_click: None,
+            repeats_opening_click: false,
             banner: None,
             gallery: Vec::new(),
             shown: 0,
@@ -168,8 +174,14 @@ fn color_image(image: &RgbaImage) -> ColorImage {
 
 impl App {
     pub(super) fn open_page(&mut self, exe: PathBuf) {
-        let opened_at = self.ctx.input(|input| input.time);
-        self.page = Some(Page::new(exe, opened_at));
+        let (now, pos, is_down) = self.ctx.input(|input| {
+            let pointer = &input.pointer;
+            (input.time, pointer.interact_pos(), pointer.primary_down())
+        });
+        let mut page = Page::new(exe, now);
+        page.opening_click = pos.map(|pos| (pos, now));
+        page.repeats_opening_click = is_down;
+        self.page = Some(page);
         self.load_page();
     }
 
@@ -198,13 +210,22 @@ impl App {
     pub(super) fn handle_page_action(&mut self, ui: &Ui, action: Option<PageAction>) {
         let Some(page) = &mut self.page else { return };
         let options = ui.ctx().options(|options| options.input_options);
-        let longest = options.max_double_click_delay;
-        let (time, is_double) = ui.input(|input| {
-            let is_double = input.pointer.button_double_clicked(PointerButton::Primary);
-            (input.time, is_double)
+        let (now, pos, is_pressed, is_clicked) = ui.input(|input| {
+            let pointer = &input.pointer;
+            let pos = pointer.interact_pos().unwrap_or_default();
+            let is_clicked = pointer.primary_clicked();
+            (input.time, pos, pointer.primary_pressed(), is_clicked)
         });
-        let action = if time - page.opened_at < longest {
-            is_double.then_some(PageAction::Perform(Action::Play))
+        if is_pressed {
+            // What counts is when the button goes down, because some hold it for long.
+            page.repeats_opening_click = page.opening_click.is_some_and(|(last, time)| {
+                now - time < options.max_double_click_delay
+                    && last.distance(pos) < options.max_click_dist
+            });
+        }
+        let action = if is_clicked && page.repeats_opening_click {
+            page.opening_click = Some((pos, now));
+            Some(PageAction::Perform(Action::Play))
         } else {
             action
         };
@@ -356,7 +377,7 @@ impl App {
     fn story(&self, ui: &mut Ui, game: &Game) -> Option<PageAction> {
         let info = match &game.lookup {
             Lookup::Found(info) => info,
-            Lookup::Pending if self.lookups.is_some() => {
+            Lookup::Pending if self.lookups.is_some() && self.lookup_problem.is_none() => {
                 ui.label(RichText::new("Looking for information…").color(MUTED));
                 return None;
             }

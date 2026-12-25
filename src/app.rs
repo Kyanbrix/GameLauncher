@@ -36,7 +36,7 @@ use crate::{
     art::{Art, cover_uv},
     artwork::ArtworkFolder,
     exe_info,
-    igdb::{Key as IgdbKey, Reply, Request, picture_file},
+    igdb::{Key as IgdbKey, Problem, Reply, Request, picture_file},
     launch,
     library::{Game, Library},
     password::AdminPassword,
@@ -73,6 +73,8 @@ pub struct App {
     lookups: Option<(Sender<Request>, Receiver<Reply>)>,
     /// When to try again after IGDB could not be reached.
     retry_at: Option<f64>,
+    /// Why there is no new information at the moment.
+    lookup_problem: Option<Problem>,
     art: HashMap<PathBuf, Art>,
     /// The scene for when there are no games.
     empty_art: Art,
@@ -177,6 +179,7 @@ impl App {
             goes_online: false,
             lookups: None,
             retry_at: None,
+            lookup_problem: None,
             art,
             empty_art: Art::new(ctx, Path::new(""), None, None, None),
             selected: None,
@@ -462,6 +465,9 @@ impl App {
     }
 
     fn add_games(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         self.page = None;
         if self.view == View::Recent {
             // New apps would not show up there.
@@ -555,6 +561,7 @@ impl App {
         self.dialog = None;
         // Files picked from now on are ignored.
         self.picker = None;
+        self.report_lookup_problem();
     }
 
     /// Closes a view that is no longer listed in the side panel.

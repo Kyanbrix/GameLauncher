@@ -25,6 +25,8 @@ use crate::{
 pub enum Dialog {
     EditGame {
         exe: PathBuf,
+        /// The name when the dialog was opened.
+        old_name: String,
         name: NameField,
         section: Option<String>,
         artwork: ArtworkField,
@@ -58,6 +60,7 @@ impl Dialog {
     pub fn edit_game(game: &Game) -> Self {
         Self::EditGame {
             exe: game.exe.clone(),
+            old_name: game.name.clone(),
             name: NameField::new(&game.name),
             section: game.section.clone(),
             artwork: ArtworkField::default(),
@@ -90,6 +93,7 @@ impl App {
         let stays_open = match &mut dialog {
             Dialog::EditGame {
                 exe,
+                old_name,
                 name,
                 section,
                 artwork,
@@ -98,7 +102,6 @@ impl App {
                 let art = self.art.get(exe).unwrap_or(&self.empty_art);
                 let sections = self.library.sections();
                 let game = self.library.games().iter().find(|g| g.exe == *exe);
-                let old_name = game.map(|game| game.name.clone()).unwrap_or_default();
                 let lookup = game.map(|game| game.lookup.clone()).unwrap_or_default();
                 let has_key = self.lookups.is_some();
                 let mut search = None;
@@ -113,10 +116,13 @@ impl App {
                     self.request(Request::Search(text));
                 }
                 if choice == Some(Choice::Confirm) {
-                    self.library.rename(exe, &name.text);
+                    // IGDB may have changed the name in the meantime.
+                    let is_renamed = *old_name != name.text.trim();
+                    if is_renamed {
+                        self.library.rename(exe, &name.text);
+                    }
                     self.library.move_to_section(exe, section.as_deref());
                     self.save_with_artwork(ctx, exe, &artwork.change);
-                    let is_renamed = old_name != name.text.trim();
                     match std::mem::take(&mut game_match.change) {
                         MatchChange::Keep if is_renamed => self.look_up_exe(exe),
                         MatchChange::Keep => {}

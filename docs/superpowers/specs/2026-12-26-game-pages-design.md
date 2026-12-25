@@ -39,7 +39,7 @@ Left out: Reviews, the "Global Rank" badge (IGDB's game data has no such rank) a
 - **Key:** stored as plain text in the data folder, readable only by the user's account. Anyone using that account can read it.
 - **No connection:** tried again every 5 minutes and at the next start. Only Admin shows a message about it.
 - **Keyboard:** Enter still plays the selected app. On a page, the left and right arrows change the screenshot.
-- **Second click of a double-click:** it lands on the page that just opened, so buttons on the page ignore clicks for the first 0.3 seconds.
+- **Second click of a double-click:** it lands on the page that just opened, so a second press at the same place within 0.5 seconds plays the app instead of pressing what is there.
 - **Small windows:** when the two columns do not fit, they are stacked with Play on top.
 - **Platforms and links** are shown as words, not logos.
 - At most 10 screenshots are kept for each app.
