@@ -1788,6 +1788,16 @@ fn cancelling_keeps_the_match() {
     assert_eq!(saved_game(&dir, "DOOM").lookup.info(), Some(&doom(1, 1993)));
 }
 
+/// How well text can be read on a background.
+fn contrast(text: Color32, background: f32) -> f32 {
+    (luminance(text) + 0.05) / (background + 0.05)
+}
+
+fn pixel_luminance(window: &image::RgbaImage, x: u32, y: u32) -> f32 {
+    let [red, green, blue, _] = window.get_pixel(x, y).0;
+    luminance(Color32::from_rgb(red, green, blue))
+}
+
 /// Even with the worst possible picture.
 #[test]
 #[ignore = "needs a graphics card"]
@@ -1797,36 +1807,76 @@ fn text_is_readable_on_a_white_picture() {
     click_on_page(&mut harness, "Edit");
     pick_picture(&mut harness, &picture(&dir, [255; 3]));
     click(&mut harness, "Save changes");
+    // The text is light, so the darkest pixel belongs to the background.
+    let check = |harness: &mut Harness<'_, App>, texts: &[(&str, Rect, Color32)]| {
+        harness.run_steps(20);
+        let window = harness.render().unwrap();
+        for (label, area, color) in texts {
+            let area = area.shrink(4.0);
+            let background = (area.top() as u32..area.bottom() as u32)
+                .flat_map(|y| (area.left() as u32..area.right() as u32).map(move |x| (x, y)))
+                .map(|(x, y)| pixel_luminance(&window, x, y))
+                .fold(1.0, f32::min);
+            let contrast = contrast(*color, background);
+            assert!(contrast >= 4.5, "{label}: {contrast}");
+        }
+    };
+    let text = |harness: &Harness<'_, App>, label: &'static str, color| {
+        (label, harness.get_by_label(label).rect(), color)
+    };
+    let page = [
+        text(&harness, "Remove", TEXT),
+        text(&harness, "Change password", TEXT),
+        text(&harness, "No playtime yet", TEXT.gamma_multiply(0.85)),
+    ];
+    check(&mut harness, &page);
+
+    click(&mut harness, "Back to library");
+    let mut name = harness.get_by_label("Select Ff").rect();
+    name.min.y = name.max.y - 18.0;
+    check(&mut harness, &[("app name", name, theme::MUTED)]);
+}
+
+#[test]
+#[ignore = "needs a graphics card"]
+fn text_is_readable_on_a_white_banner() {
+    let (dir, mut harness) = launcher(&["Roblox"]);
+    for id in ["co1", "ar1", "sc1"] {
+        downloaded(&mut harness, exe("Roblox"), id, [255; 3]);
+    }
+    found(&mut harness, exe("Roblox"), "Roblox", Some(full_info(1)));
+    unlock(&dir, &mut harness);
+    open_page(&mut harness, "Roblox");
+    load_pictures(&mut harness);
     harness.run_steps(20);
     let window = harness.render().unwrap();
-
-    let mut tile = harness.get_by_label("Select Ff").rect();
-    tile.min.y = tile.max.y - 18.0;
+    let genres = harness
+        .query_all_by_label("Adventure, Simulator")
+        .next()
+        .unwrap()
+        .rect();
+    let light = TEXT.gamma_multiply(0.85);
     for (label, area, color) in [
-        ("app name", tile, theme::MUTED),
-        ("Remove", harness.get_by_label("Remove").rect(), TEXT),
-        (
-            "Change password",
-            harness.get_by_label("Change password").rect(),
-            TEXT,
-        ),
+        ("back", harness.get_by_label("Back to library").rect(), TEXT),
+        ("name", harness.get_by_label("Roblox").rect(), TEXT),
+        ("genres", genres, light),
         (
             "playtime",
             harness.get_by_label("No playtime yet").rect(),
-            TEXT.gamma_multiply(0.85),
+            light,
+        ),
+        (
+            "summary",
+            harness.get_by_label("Create your own games.").rect(),
+            TEXT,
         ),
     ] {
-        // The text is light, so the darkest pixel belongs to the background.
-        let area = area.shrink(4.0);
-        let pixels = (area.top() as u32..area.bottom() as u32)
-            .flat_map(|y| (area.left() as u32..area.right() as u32).map(move |x| (x, y)));
-        let background = pixels
-            .map(|(x, y)| {
-                let [red, green, blue, _] = window.get_pixel(x, y).0;
-                luminance(Color32::from_rgb(red, green, blue))
-            })
-            .fold(1.0, f32::min);
-        let contrast = (luminance(color) + 0.05) / (background + 0.05);
+        // Right next to the text, there is nothing but the background.
+        let x = area.left() as u32 - 3;
+        let background = (area.top() as u32..area.bottom() as u32)
+            .map(|y| pixel_luminance(&window, x, y))
+            .fold(0.0, f32::max);
+        let contrast = contrast(color, background);
         assert!(contrast >= 4.5, "{label}: {contrast}");
     }
 }
@@ -1895,4 +1945,13 @@ fn preview_page() {
         let output = format!("{}/target/{name}.png", env!("CARGO_MANIFEST_DIR"));
         harness.render().unwrap().save(output).unwrap();
     }
+    harness.set_size(Vec2::from([1200.0, 720.0]));
+    let requests = listen(&mut harness);
+    harness.run();
+    click(&mut harness, "Edit");
+    let mut games = vec![doom(1, 1993), doom(2, 2016)];
+    games[1].platforms = vec!["PC (Microsoft Windows)".into(), "Xbox One".into()];
+    search(&mut harness, &requests, games);
+    let output = concat!(env!("CARGO_MANIFEST_DIR"), "/target/preview-edit.png");
+    harness.render().unwrap().save(output).unwrap();
 }
