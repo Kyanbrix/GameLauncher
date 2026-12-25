@@ -9,7 +9,7 @@ use eframe::egui::{
     vec2,
 };
 
-use super::{App, View, artwork_field::ArtworkField};
+use super::{App, View, artwork_field::ArtworkField, key_form::KeyForm};
 use crate::{
     art::Art,
     library::Game,
@@ -33,6 +33,7 @@ pub enum Dialog {
     },
     DeleteSection(String),
     ChangePassword(PasswordForm),
+    IgdbKey(KeyForm),
 }
 
 pub struct NameField {
@@ -42,7 +43,7 @@ pub struct NameField {
 
 /// What the user chose in a dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
+pub enum Choice {
     Confirm,
     Cancel,
 }
@@ -90,9 +91,14 @@ impl App {
                 let sections = self.library.sections();
                 let choice = edit_game(ctx, name, section, sections, artwork, art);
                 if choice == Some(Choice::Confirm) {
+                    let old_name = self.library.games().iter().find(|g| g.exe == *exe);
+                    let old_name = old_name.map(|game| game.name.clone());
                     self.library.rename(exe, &name.text);
                     self.library.move_to_section(exe, section.as_deref());
                     self.save_with_artwork(ctx, exe, &artwork.change);
+                    if old_name.as_deref() != Some(name.text.trim()) {
+                        self.look_up_exe(exe);
+                    }
                 }
                 choice.is_none()
             }
@@ -102,14 +108,20 @@ impl App {
                     "The app itself stays on your PC. Its playtime and picture are deleted here.";
                 let choice = confirm(ctx, &title, hint, "Remove app");
                 if choice == Some(Choice::Confirm) {
+                    // Its information can have arrived after the dialog was opened.
+                    let info = self.library.games().iter().find(|g| g.exe == game.exe);
+                    let info = info.and_then(|game| game.lookup.info()).cloned();
                     self.library.remove(&game.exe);
                     self.art.remove(&game.exe);
                     self.leave_hidden_view();
                     self.report(format!("Removed {}.", game.name));
-                    if self.save()
-                        && let Some(picture) = &game.artwork
-                    {
-                        self.artwork.delete(picture);
+                    if self.save() {
+                        if let Some(picture) = &game.artwork {
+                            self.artwork.delete(picture);
+                        }
+                        if let Some(info) = &info {
+                            self.delete_unused_pictures(info);
+                        }
                     }
                 }
                 choice.is_none()
@@ -152,6 +164,14 @@ impl App {
                     self.report("Password changed.");
                 }
                 modal.inner.is_none() && !modal.should_close()
+            }
+            Dialog::IgdbKey(form) => {
+                let modal = modal(ctx, |ui| form.show(ui));
+                let choice = choice(&modal);
+                if choice == Some(Choice::Confirm) {
+                    self.save_key(form.result());
+                }
+                choice.is_none()
             }
         };
         if stays_open {
@@ -257,11 +277,11 @@ fn choice(modal: &ModalResponse<Option<Choice>>) -> Option<Choice> {
         .or_else(|| modal.should_close().then_some(Choice::Cancel))
 }
 
-fn title(ui: &mut Ui, text: &str) {
+pub fn title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(title_font(26.0)));
 }
 
-fn buttons(
+pub fn buttons(
     ui: &mut Ui,
     action: &str,
     color: Color32,

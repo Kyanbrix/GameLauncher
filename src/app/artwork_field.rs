@@ -46,7 +46,7 @@ impl ArtworkField {
         ui.label("Picture");
         let (texture, label) = match &self.change {
             ArtworkChange::Replace { preview, .. } => (Some(preview.clone()), "New picture"),
-            ArtworkChange::Keep if art.cover.is_some() => {
+            ArtworkChange::Keep if art.has_picture => {
                 (Some(art.backdrop.clone()), "Current picture")
             }
             _ => (None, "No picture"),

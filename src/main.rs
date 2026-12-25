@@ -42,6 +42,7 @@ fn main() -> eframe::Result {
             let data_folder = folders.data_dir();
             let mut app = app::App::new(&cc.egui_ctx, data_folder);
             app.watch_running_programs(&cc.egui_ctx);
+            app.go_online();
             Ok(Box::new(app))
         }),
     )

@@ -2,6 +2,8 @@
 
 mod artwork_field;
 mod dialogs;
+mod key_form;
+mod lookup;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -11,7 +13,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::Duration,
 };
@@ -25,12 +27,15 @@ use eframe::egui::{
 use self::{
     artwork_field::ArtworkChange,
     dialogs::Dialog,
+    key_form::KeyForm,
     widgets::{RunState, STAGE_BUTTON_HEIGHT, TILE_CELL, empty_state, play_button, tile},
 };
 use crate::{
     art::{Art, cover_uv},
     artwork::ArtworkFolder,
-    exe_info, launch,
+    exe_info,
+    igdb::{Key as IgdbKey, Reply, Request, picture_file},
+    launch,
     library::{Game, Library},
     password::AdminPassword,
     password_form::{Outcome, PasswordForm},
@@ -59,6 +64,15 @@ pub struct App {
     ctx: egui::Context,
     library: Library,
     artwork: ArtworkFolder,
+    /// The pictures from IGDB.
+    game_pictures: ArtworkFolder,
+    /// Where the key to IGDB is saved.
+    key_file: PathBuf,
+    goes_online: bool,
+    /// The connection to IGDB, if there is a key.
+    lookups: Option<(Sender<Request>, Receiver<Reply>)>,
+    /// When to try again after IGDB could not be reached.
+    retry_at: Option<f64>,
     art: HashMap<PathBuf, Art>,
     /// The scene for when there are no games.
     empty_art: Art,
@@ -111,10 +125,17 @@ enum Tab {
     Admin,
 }
 
-fn load_art(ctx: &egui::Context, artwork: &ArtworkFolder, game: &Game) -> Art {
+fn load_art(
+    ctx: &egui::Context,
+    artwork: &ArtworkFolder,
+    game_pictures: &ArtworkFolder,
+    game: &Game,
+) -> Art {
     let icon = exe_info::read(&game.exe).icon;
     let picture = game.artwork.as_ref().and_then(|name| artwork.load(name));
-    Art::new(ctx, &game.exe, icon.as_ref(), picture)
+    let cover = game.lookup.info().and_then(|info| info.cover.as_ref());
+    let cover = cover.and_then(|id| game_pictures.load(&picture_file(id)));
+    Art::new(ctx, &game.exe, icon.as_ref(), picture, cover)
 }
 
 fn starting_text(game: &Game) -> String {
@@ -137,16 +158,25 @@ impl App {
         theme::apply(ctx);
         let (library, warning) = Library::load(data_folder.join("library.json"));
         let artwork = ArtworkFolder::new(data_folder.join("artwork"));
+        let game_pictures = ArtworkFolder::new(data_folder.join("igdb"));
         let games = library.games().iter();
         let art = games
-            .map(|game| (game.exe.clone(), load_art(ctx, &artwork, game)))
+            .map(|game| {
+                let art = load_art(ctx, &artwork, &game_pictures, game);
+                (game.exe.clone(), art)
+            })
             .collect();
         let mut app = Self {
             ctx: ctx.clone(),
             library,
             artwork,
+            game_pictures,
+            key_file: data_folder.join("igdb-key.json"),
+            goes_online: false,
+            lookups: None,
+            retry_at: None,
             art,
-            empty_art: Art::new(ctx, Path::new(""), None, None),
+            empty_art: Art::new(ctx, Path::new(""), None, None, None),
             selected: None,
             scroll_to_selected: false,
             columns: 1,
@@ -270,7 +300,7 @@ impl App {
         // Everything that refers to the app by its path has to follow.
         self.art.remove(exe);
         if let Some(game) = self.library.games().iter().find(|g| g.exe == new) {
-            let art = load_art(&self.ctx, &self.artwork, game);
+            let art = load_art(&self.ctx, &self.artwork, &self.game_pictures, game);
             self.art.insert(new.clone(), art);
         }
         if self.running.remove(exe) {
@@ -377,7 +407,7 @@ impl App {
         };
         let old = self.library.set_artwork(exe, new.clone());
         if let Some(game) = self.library.games().iter().find(|g| g.exe == exe) {
-            let art = load_art(ctx, &self.artwork, game);
+            let art = load_art(ctx, &self.artwork, &self.game_pictures, game);
             self.art.insert(exe.to_owned(), art);
         }
         // Until the library is saved, it still refers to the old picture.
@@ -441,16 +471,17 @@ impl App {
                 continue;
             }
             let info = exe_info::read(&exe);
-            let art = Art::new(ctx, &exe, info.icon.as_ref(), None);
+            let art = Art::new(ctx, &exe, info.icon.as_ref(), None, None);
             self.art.insert(exe.clone(), art);
             self.select(exe.clone());
             added.push(info.name.clone());
             self.library.add(Game {
                 name: info.name,
-                exe,
+                exe: exe.clone(),
                 section: self.view.section().map(str::to_owned),
                 ..Game::default()
             });
+            self.look_up_exe(&exe);
         }
 
         let added_text = match added.as_slice() {
@@ -559,6 +590,10 @@ impl App {
             if ui.add(change).clicked() {
                 self.dialog = Some(Dialog::ChangePassword(PasswordForm::change()));
             }
+            if ui.add(Button::new("IGDB key").min_size(size)).clicked() {
+                let key = IgdbKey::load(&self.key_file).unwrap_or_default();
+                self.dialog = Some(Dialog::IgdbKey(KeyForm::new(key)));
+            }
         });
     }
 
@@ -605,7 +640,7 @@ impl App {
             let opacity = ui.ctx().animate_bool_with_time(id, shown, 0.3);
             if opacity > 0.0 {
                 let mut image = Image::new(&art.backdrop);
-                if art.cover.is_some() {
+                if art.has_picture {
                     image = image.uv(cover_uv(art.backdrop.resolution_vec2(), rect.size()));
                 }
                 let shade = Color32::from_gray((art.brightness * 255.0) as u8);
@@ -621,7 +656,7 @@ impl App {
         let mut bottom = rect;
         bottom.min.y += rect.height() * 0.25;
         let floor = INK.gamma_multiply(0.92);
-        if self.scene().cover.is_some() {
+        if self.scene().has_picture {
             // A picture has details everywhere, so the shelf needs more cover.
             let mut shelf = bottom;
             bottom.max.y = rect.top() + rect.height() * 0.8;
@@ -649,7 +684,7 @@ impl App {
         let state = self.state_of(&game);
 
         let space = icon_space(rect.size());
-        if let (Some(icon), None) = (&art.icon, &art.cover) {
+        if let (Some(icon), false) = (&art.icon, art.has_picture) {
             // Enlarging a small icon a lot only shows its pixels.
             let size = space.min(icon.resolution * 1.5).min(240.0);
             let center = pos2(rect.right() - space / 2.0, rect.center().y);
@@ -811,6 +846,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_picked_games(ctx);
         self.receive_observations();
+        self.receive_replies();
         self.expire_starting(ctx);
     }
 

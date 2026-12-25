@@ -58,6 +58,10 @@ impl ArtworkFolder {
         Self(folder)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
     /// Returns the name to load it by. No two games share a file.
     pub fn store(&self, exe: &Path, picture: &RgbImage) -> ImageResult<String> {
         let mut content = Vec::new();

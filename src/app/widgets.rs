@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    art::Art,
+    art::{Art, cover_uv},
     library::Game,
     theme::{INK, MUTED, RUNNING, TEXT, title_font},
 };
@@ -303,7 +303,7 @@ pub fn tile(ui: &mut Ui, game: &Game, art: &Art, selected: bool, state: RunState
     let square = Rect::from_min_size(cell.min, Vec2::splat(TILE_SIZE));
 
     let background = match &art.cover {
-        Some(cover) => Image::new(cover),
+        Some(cover) => Image::new(cover).uv(cover_uv(cover.resolution_vec2(), square.size())),
         // The colorful, square part of the backdrop.
         None => {
             let colorful = Rect::from_min_max(pos2(0.36, 0.0), pos2(0.985, 1.0));

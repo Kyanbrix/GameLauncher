@@ -4,7 +4,14 @@ use egui_kittest::{Harness, kittest::Queryable};
 use tempfile::{TempDir, tempdir};
 
 use super::*;
-use crate::{art::luminance, artwork, password::AdminPassword, playtime, running};
+use crate::{
+    art::luminance,
+    artwork,
+    igdb::{Key, Problem, Reply, Request, picture_file},
+    info::{GameInfo, Lookup},
+    password::AdminPassword,
+    playtime, running,
+};
 
 /// The launcher with these games already saved. Their files do not exist.
 fn launcher(names: &[&str]) -> (TempDir, Harness<'static, App>) {
@@ -1025,6 +1032,263 @@ fn play_starts_the_updated_app() {
     stop.arg("-f").arg(folder).status().unwrap();
     assert!(is_running);
     assert_eq!(saved_game(&dir, "Roblox").exe, new);
+}
+
+fn exe(name: &str) -> PathBuf {
+    format!("/nowhere/{name}.exe").into()
+}
+
+fn info(name: &str) -> GameInfo {
+    GameInfo {
+        id: 1,
+        name: name.into(),
+        cover: Some("co1".into()),
+        gallery: vec!["sc1".into()],
+        ..GameInfo::default()
+    }
+}
+
+fn reply(harness: &mut Harness<'_, App>, reply: Reply) {
+    harness.state_mut().handle_reply(reply);
+    harness.run();
+}
+
+/// Pretends that IGDB knows this about an app.
+fn found(harness: &mut Harness<'_, App>, exe: PathBuf, name: &str, info: Option<GameInfo>) {
+    let name = name.to_owned();
+    let info = info.map(Box::new);
+    reply(harness, Reply::Found { exe, name, info });
+}
+
+/// Pretends that this picture was downloaded for an app.
+fn downloaded(harness: &mut Harness<'_, App>, exe: PathBuf, id: &str, color: [u8; 3]) {
+    let picture = image::RgbImage::from_pixel(100, 140, image::Rgb(color));
+    let mut content = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut content, image::ImageFormat::Png)
+        .unwrap();
+    let folder = &harness.state().game_pictures;
+    folder
+        .store_as(&picture_file(id), content.get_ref())
+        .unwrap();
+    reply(harness, Reply::Pictures { exe });
+}
+
+/// Receives what the launcher asks of IGDB.
+fn listen(harness: &mut Harness<'_, App>) -> Receiver<Request> {
+    let (sender, requests) = mpsc::channel();
+    let (_, replies) = mpsc::channel();
+    harness.state_mut().lookups = Some((sender, replies));
+    requests
+}
+
+fn finds(requests: &Receiver<Request>) -> Vec<String> {
+    let names = requests.try_iter().filter_map(|request| match request {
+        Request::Find { name, .. } => Some(name),
+        _ => None,
+    });
+    names.collect()
+}
+
+#[test]
+fn information_is_filled_in_after_adding() {
+    let (dir, mut harness) = unlocked(&[]);
+    let requests = listen(&mut harness);
+    add(&mut harness, &["/nowhere/Doom.exe"]);
+    assert_eq!(finds(&requests), ["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("DOOM")));
+    assert_eq!(saved_game(&dir, "DOOM").lookup.info(), Some(&info("DOOM")));
+    let request = requests.try_recv().unwrap();
+    assert!(
+        matches!(&request, Request::Pictures { exe: path, info: wanted }
+            if *path == exe("Doom") && **wanted == info("DOOM")),
+        "{request:?}"
+    );
+    downloaded(&mut harness, exe("Doom"), "co1", [200, 80, 40]);
+    assert!(harness.state().art[&exe("Doom")].cover.is_some());
+}
+
+#[test]
+fn an_app_igdb_does_not_know_is_not_looked_up_again() {
+    let (dir, mut harness) = unlocked(&["Notes"]);
+    found(&mut harness, exe("Notes"), "Notes", None);
+    assert_eq!(saved_game(&dir, "Notes").lookup, Lookup::NotFound);
+    let requests = listen(&mut harness);
+    harness.state().request_missing();
+    assert!(finds(&requests).is_empty());
+    // Until it gets another name.
+    click(&mut harness, "Edit");
+    fill_in(&mut harness, &["Doom"]);
+    assert_eq!(finds(&requests), ["Doom"]);
+}
+
+#[test]
+fn a_name_from_the_exe_is_replaced_but_not_a_chosen_one() {
+    let (dir, mut harness) = unlocked(&["Doom", "Quake"]);
+    click(&mut harness, "Edit");
+    fill_in(&mut harness, &["My game"]);
+    found(&mut harness, exe("Doom"), "My game", Some(info("DOOM")));
+    found(&mut harness, exe("Quake"), "Quake", Some(info("QUAKE")));
+    assert_eq!(saved_names(&dir), ["My game", "QUAKE"]);
+}
+
+#[test]
+fn an_answer_for_an_old_name_is_ignored() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Edit");
+    fill_in(&mut harness, &["Quake"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("DOOM")));
+    assert!(saved_game(&dir, "Quake").lookup.is_pending());
+}
+
+#[test]
+fn an_answer_that_comes_after_a_decision_is_ignored() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    let library = &mut harness.state_mut().library;
+    library.set_lookup(&exe("Doom"), Lookup::Declined);
+    library.save().unwrap();
+    found(&mut harness, exe("Doom"), "Doom", Some(info("DOOM")));
+    assert_eq!(saved_game(&dir, "Doom").lookup, Lookup::Declined);
+}
+
+#[test]
+fn an_app_that_updates_during_a_lookup_keeps_its_information() {
+    let (dir, mut harness) = with_roblox();
+    let new = install(&dir, NEW);
+    observe_roblox(&dir, &mut harness, NEW, 10_000);
+    harness.state_mut().handle_reply(Reply::Found {
+        exe: roblox(&dir, OLD),
+        name: "Roblox".into(),
+        info: Some(Box::new(info("Roblox"))),
+    });
+    let game = saved_game(&dir, "Roblox");
+    assert_eq!((game.exe, game.lookup.info()), (new, Some(&info("Roblox"))));
+}
+
+#[test]
+fn a_chosen_picture_stays_after_a_match() {
+    let (_dir, mut harness) = with_picture();
+    let accent = harness.state().art[&exe("Doom")].accent;
+    found(&mut harness, exe("Doom"), "Doom", Some(info("Doom")));
+    downloaded(&mut harness, exe("Doom"), "co1", [40, 80, 220]);
+    let art = &harness.state().art[&exe("Doom")];
+    assert!(art.has_picture);
+    assert_eq!(art.accent, accent);
+}
+
+#[test]
+fn a_game_cover_is_not_shown_as_a_chosen_picture() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("Doom")));
+    downloaded(&mut harness, exe("Doom"), "co1", [40, 80, 220]);
+    click(&mut harness, "Edit");
+    harness.get_by_label("No picture");
+    drop(harness);
+    // It is still there after a restart.
+    assert!(has_cover(&open(&dir), "Doom"));
+}
+
+#[test]
+fn a_missing_picture_is_requested_again() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("Doom")));
+    downloaded(&mut harness, exe("Doom"), "co1", [40, 80, 220]);
+    let requests = listen(&mut harness);
+    harness.state().request_missing();
+    assert!(matches!(requests.try_recv(), Ok(Request::Pictures { .. })));
+    downloaded(&mut harness, exe("Doom"), "sc1", [40, 80, 220]);
+    harness.state().request_missing();
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn connection_problems_are_only_shown_in_admin() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    reply(&mut harness, Reply::Failed(Problem::KeyRefused));
+    harness.get_by_label("IGDB did not accept the key. Check it under IGDB key.");
+    click(&mut harness, "Apps");
+    reply(&mut harness, Reply::Failed(Problem::Unreachable));
+    assert!(harness.query_by_label_contains("IGDB").is_none());
+}
+
+#[test]
+fn lookups_are_tried_again_later() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    let requests = listen(&mut harness);
+    reply(&mut harness, Reply::Failed(Problem::Unreachable));
+    assert!(finds(&requests).is_empty());
+    harness.state_mut().retry_at = Some(0.0);
+    harness.run();
+    assert_eq!(finds(&requests), ["Doom"]);
+    harness.run_steps(5);
+    assert!(finds(&requests).is_empty());
+}
+
+#[test]
+fn removing_an_app_spares_pictures_others_use() {
+    let (_dir, mut harness) = unlocked(&["Doom", "Quake"]);
+    let mut quake = info("Quake");
+    quake.cover = Some("co2".into());
+    for (name, info) in [("Doom", info("Doom")), ("Quake", quake)] {
+        let cover = info.cover.clone().unwrap();
+        found(&mut harness, exe(name), name, Some(info));
+        downloaded(&mut harness, exe(name), &cover, [40, 80, 220]);
+        downloaded(&mut harness, exe(name), "sc1", [40, 80, 220]);
+    }
+    let is_kept = |harness: &Harness<'_, App>| {
+        ["co1.jpg", "co2.jpg", "sc1.jpg"].map(|file| harness.state().game_pictures.contains(file))
+    };
+    click(&mut harness, "Remove");
+    click(&mut harness, "Remove app");
+    assert_eq!(is_kept(&harness), [false, true, true]);
+    click(&mut harness, "Remove");
+    click(&mut harness, "Remove app");
+    assert_eq!(is_kept(&harness), [false; 3]);
+}
+
+#[test]
+fn pictures_that_arrive_before_a_removal_is_confirmed_are_deleted() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Remove");
+    found(&mut harness, exe("Doom"), "Doom", Some(info("Doom")));
+    downloaded(&mut harness, exe("Doom"), "co1", [40, 80, 220]);
+    click(&mut harness, "Remove app");
+    assert!(!harness.state().game_pictures.contains("co1.jpg"));
+}
+
+#[test]
+fn the_key_can_be_saved_and_removed() {
+    let (dir, mut harness) = unlocked(&[]);
+    let saved = || Key::load(&dir.path().join("igdb-key.json"));
+    click(&mut harness, "IGDB key");
+    fill_in(&mut harness, &[" my-id ", "my-secret"]);
+    harness.get_by_label("IGDB key saved.");
+    let key = saved().unwrap();
+    assert_eq!(
+        (key.client_id.as_str(), key.client_secret.as_str()),
+        ("my-id", "my-secret")
+    );
+
+    click(&mut harness, "IGDB key");
+    let Some(Dialog::IgdbKey(form)) = &mut harness.state_mut().dialog else {
+        panic!("the dialog is not open");
+    };
+    assert!(form.key == key);
+    form.key = Key::default();
+    harness.run();
+    click(&mut harness, "Save key");
+    harness.get_by_label("IGDB key removed.");
+    assert!(saved().is_none());
+}
+
+#[test]
+fn half_a_key_cannot_be_saved() {
+    let (dir, mut harness) = unlocked(&[]);
+    click(&mut harness, "IGDB key");
+    fill_in(&mut harness, &["my-id"]);
+    click(&mut harness, "Save key");
+    harness.get_by_label("Save key");
+    assert!(!dir.path().join("igdb-key.json").exists());
 }
 
 /// Even with the worst possible picture.
