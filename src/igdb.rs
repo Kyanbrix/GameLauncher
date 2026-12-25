@@ -1,14 +1,324 @@
 //! Gets information about games from igdb.com.
 
-use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
 
-use crate::info::{GameInfo, Link};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use ureq::{
+    Agent,
+    http::Response,
+    tls::{TlsConfig, TlsProvider},
+};
+
+use crate::{
+    artwork::ArtworkFolder,
+    files,
+    info::{GameInfo, Link},
+};
 
 const FIELDS: &str = "name,alternative_names.name,summary,url,first_release_date,\
     total_rating_count,genres.name,cover.image_id,artworks.image_id,screenshots.image_id,\
     platforms.name,involved_companies.developer,involved_companies.publisher,\
     involved_companies.company.name,websites.url,websites.type.type";
 const GALLERY_SIZE: usize = 10;
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// IGDB answers at most four requests per second.
+const PAUSE: Duration = Duration::from_millis(250);
+
+/// What IGDB gives to everyone who wants to use it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Key {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl Key {
+    pub fn load(file: &Path) -> Option<Self> {
+        let key: Self = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+        (!key.client_id.is_empty() && !key.client_secret.is_empty()).then_some(key)
+    }
+
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        files::replace_private(file, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    KeyRefused,
+    Unreachable,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::KeyRefused => "IGDB did not accept the key. Check it under IGDB key.",
+            Self::Unreachable => {
+                "IGDB could not be reached. Information about apps will be filled in later."
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum Request {
+    Find {
+        exe: PathBuf,
+        name: String,
+    },
+    /// Lists everything that could be meant.
+    Search(String),
+    /// Downloads the pictures that are not there yet.
+    Pictures {
+        exe: PathBuf,
+        info: Box<GameInfo>,
+    },
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    Found {
+        exe: PathBuf,
+        /// The name that was looked up.
+        name: String,
+        info: Option<Box<GameInfo>>,
+    },
+    Candidates {
+        text: String,
+        games: Result<Vec<GameInfo>, Problem>,
+    },
+    /// Some of its pictures arrived.
+    Pictures {
+        exe: PathBuf,
+    },
+    Failed(Problem),
+}
+
+/// Answers requests on a thread, which ends when the sender is dropped.
+pub fn start(
+    ctx: &egui::Context,
+    key: Key,
+    pictures: PathBuf,
+) -> (Sender<Request>, Receiver<Reply>) {
+    let (request_sender, requests) = mpsc::channel();
+    let (reply_sender, replies) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let folder = ArtworkFolder::new(pictures);
+        let mut client = Client::new(key, Servers::default());
+        let mut waiting = VecDeque::new();
+        loop {
+            if waiting.is_empty() {
+                let Ok(request) = requests.recv() else { return };
+                waiting.push_back(request);
+            }
+            loop {
+                match requests.try_recv() {
+                    Ok(request) => waiting.push_back(request),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            let Some(request) = next(&mut waiting) else {
+                continue;
+            };
+            let mut failed = false;
+            client.answer(request, &folder, &mut |reply| {
+                failed |= matches!(reply, Reply::Failed(_));
+                // Sending only fails when nobody is interested any more.
+                let _ = reply_sender.send(reply);
+                ctx.request_repaint();
+            });
+            if failed {
+                // The others would fail as well, each after a long wait.
+                waiting.retain(|request| !matches!(request, Request::Find { .. }));
+            }
+        }
+    });
+    (request_sender, replies)
+}
+
+/// Someone is waiting for the result of a search, so it goes first.
+fn next(waiting: &mut VecDeque<Request>) -> Option<Request> {
+    let search = |request: &Request| matches!(request, Request::Search(_));
+    waiting.remove(waiting.iter().position(search).unwrap_or(0))
+}
+
+pub fn picture_file(id: &str) -> String {
+    format!("{id}.jpg")
+}
+
+/// Where to send requests.
+struct Servers {
+    token: String,
+    games: String,
+    pictures: String,
+}
+
+impl Default for Servers {
+    fn default() -> Self {
+        Self {
+            token: "https://id.twitch.tv/oauth2/token".to_owned(),
+            games: "https://api.igdb.com/v4/games".to_owned(),
+            pictures: "https://images.igdb.com/igdb/image/upload".to_owned(),
+        }
+    }
+}
+
+struct Client {
+    agent: Agent,
+    key: Key,
+    servers: Servers,
+    /// Works for about 60 days.
+    token: Option<String>,
+    last_request: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+}
+
+impl Client {
+    fn new(key: Key, servers: Servers) -> Self {
+        let provider = if cfg!(windows) {
+            TlsProvider::NativeTls
+        } else {
+            TlsProvider::Rustls
+        };
+        let config = Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .http_status_as_error(false)
+            .tls_config(TlsConfig::builder().provider(provider).build());
+        Self {
+            agent: config.build().into(),
+            key,
+            servers,
+            token: None,
+            last_request: None,
+        }
+    }
+
+    fn answer(&mut self, request: Request, folder: &ArtworkFolder, reply: &mut dyn FnMut(Reply)) {
+        match request {
+            Request::Find { exe, name } => reply(match self.games(&name) {
+                Ok(games) => Reply::Found {
+                    info: best_match(&name, games).map(Box::new),
+                    exe,
+                    name,
+                },
+                Err(problem) => Reply::Failed(problem),
+            }),
+            Request::Search(text) => {
+                let games = self.games(&text);
+                let games = games.map(|games| games.into_iter().map(|game| game.info).collect());
+                reply(Reply::Candidates { text, games });
+            }
+            Request::Pictures { exe, info } => {
+                for id in info.pictures() {
+                    let is_cover = info.cover.as_deref() == Some(id);
+                    // One that is missing is tried again at the next start.
+                    self.fetch_picture(id, is_cover, folder);
+                    if is_cover {
+                        reply(Reply::Pictures { exe: exe.clone() });
+                    }
+                }
+                reply(Reply::Pictures { exe });
+            }
+        }
+    }
+
+    fn games(&mut self, name: &str) -> Result<Vec<Candidate>, Problem> {
+        let query = search_query(name);
+        let mut was_refused = false;
+        let mut was_too_fast = false;
+        loop {
+            let token = match &self.token {
+                Some(token) => token.clone(),
+                None => {
+                    let token = self.new_token()?;
+                    self.token.insert(token).clone()
+                }
+            };
+            if let Some(last_request) = self.last_request {
+                thread::sleep(PAUSE.saturating_sub(last_request.elapsed()));
+            }
+            let request = self
+                .agent
+                .post(&self.servers.games)
+                .header("Client-ID", &self.key.client_id)
+                .header("Authorization", format!("Bearer {token}"));
+            let answer = request.send(&query);
+            self.last_request = Some(Instant::now());
+            match read(answer)? {
+                (200, content) => {
+                    return parse_games(&content).map_err(|_| Problem::Unreachable);
+                }
+                (401, _) => {
+                    self.token = None;
+                    if was_refused {
+                        return Err(Problem::KeyRefused);
+                    }
+                    was_refused = true;
+                }
+                (429, _) if !was_too_fast => {
+                    was_too_fast = true;
+                    thread::sleep(Duration::from_secs(1));
+                }
+                _ => return Err(Problem::Unreachable),
+            }
+        }
+    }
+
+    fn new_token(&self) -> Result<String, Problem> {
+        let answer = self.agent.post(&self.servers.token).send_form([
+            ("client_id", self.key.client_id.as_str()),
+            ("client_secret", self.key.client_secret.as_str()),
+            ("grant_type", "client_credentials"),
+        ]);
+        match read(answer)? {
+            (200, content) => {
+                let token: Token =
+                    serde_json::from_slice(&content).map_err(|_| Problem::Unreachable)?;
+                Ok(token.access_token)
+            }
+            (400 | 401 | 403, _) => Err(Problem::KeyRefused),
+            _ => Err(Problem::Unreachable),
+        }
+    }
+
+    fn fetch_picture(&self, id: &str, is_cover: bool, folder: &ArtworkFolder) {
+        let file = picture_file(id);
+        if folder.contains(&file) {
+            return;
+        }
+        let size = if is_cover {
+            "t_cover_big_2x"
+        } else {
+            "t_screenshot_huge"
+        };
+        let address = format!("{}/{size}/{id}.jpg", self.servers.pictures);
+        if let Ok((200, content)) = read(self.agent.get(address).call()) {
+            // A damaged one is as good as none.
+            let _ = folder.store_as(&file, &content);
+        }
+    }
+}
+
+/// The status and the content.
+fn read(answer: Result<Response<ureq::Body>, ureq::Error>) -> Result<(u16, Vec<u8>), Problem> {
+    let mut answer = answer.map_err(|_| Problem::Unreachable)?;
+    let content = answer.body_mut().read_to_vec();
+    let content = content.map_err(|_| Problem::Unreachable)?;
+    Ok((answer.status().as_u16(), content))
+}
 
 /// A game that could be the one that was searched for.
 struct Candidate {
@@ -188,6 +498,15 @@ fn simplified(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use tempfile::{TempDir, tempdir};
+
     use super::*;
 
     #[test]
@@ -331,5 +650,286 @@ mod tests {
             candidate("Doom", &[], 20),
         ];
         assert_eq!(best_match("Doom", games).unwrap().id, 900);
+    }
+
+    const TOKEN: &str = r#"{"access_token": "secret-token", "expires_in": 5000000}"#;
+    const DOOM: &str = r#"[{"id": 1, "name": "Doom"}]"#;
+
+    /// Gives these answers one after another, and passes on what it was asked.
+    fn server(answers: Vec<(u16, Vec<u8>)>) -> (Servers, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, requests) = mpsc::channel();
+        thread::spawn(move || {
+            for (status, content) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !is_complete(&request) {
+                    let mut part = [0; 4096];
+                    let length = stream.read(&mut part).unwrap();
+                    assert!(length > 0, "the request ended early");
+                    request.extend_from_slice(&part[..length]);
+                }
+                let _ = sender.send(String::from_utf8(request).unwrap());
+                let head = format!(
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    content.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&content).unwrap();
+            }
+        });
+        let servers = Servers {
+            token: format!("{address}/token"),
+            games: format!("{address}/games"),
+            pictures: format!("{address}/pictures"),
+        };
+        (servers, requests)
+    }
+
+    fn is_complete(request: &[u8]) -> bool {
+        let request = String::from_utf8_lossy(request).into_owned();
+        let Some((head, body)) = request.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let head = head.to_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "));
+        body.len() >= length.map_or(0, |length| length.parse().unwrap())
+    }
+
+    fn text(status: u16, content: &str) -> (u16, Vec<u8>) {
+        (status, content.as_bytes().to_vec())
+    }
+
+    fn key() -> Key {
+        Key {
+            client_id: "my-id".into(),
+            client_secret: "my-secret".into(),
+        }
+    }
+
+    /// All replies to a request, with a folder for pictures.
+    fn ask(servers: Servers, request: Request) -> (TempDir, Vec<Reply>) {
+        let dir = tempdir().unwrap();
+        let folder = ArtworkFolder::new(dir.path().to_owned());
+        let mut replies = Vec::new();
+        let mut client = Client::new(key(), servers);
+        client.answer(request, &folder, &mut |reply| replies.push(reply));
+        (dir, replies)
+    }
+
+    fn find_doom() -> Request {
+        Request::Find {
+            exe: "/games/doom.exe".into(),
+            name: "Doom".into(),
+        }
+    }
+
+    fn is_doom(replies: &[Reply]) -> bool {
+        matches!(replies, [Reply::Found { exe, name, info: Some(info) }]
+            if exe == Path::new("/games/doom.exe") && name == "Doom" && info.name == "Doom")
+    }
+
+    #[test]
+    fn a_game_is_found() {
+        let (servers, requests) = server(vec![text(200, TOKEN), text(200, DOOM)]);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(is_doom(&replies), "{replies:?}");
+
+        let requests: Vec<_> = requests.try_iter().collect();
+        assert!(requests[0].starts_with("POST /token "), "{}", requests[0]);
+        for field in [
+            "client_id=my-id",
+            "client_secret=my-secret",
+            "grant_type=client_credentials",
+        ] {
+            assert!(requests[0].contains(field), "{}", requests[0]);
+        }
+        assert!(requests[1].starts_with("POST /games "), "{}", requests[1]);
+        let head = requests[1].to_lowercase();
+        assert!(head.contains("client-id: my-id"), "{head}");
+        assert!(
+            head.contains("authorization: bearer secret-token"),
+            "{head}"
+        );
+        assert!(requests[1].ends_with(&search_query("Doom")));
+    }
+
+    #[test]
+    fn a_game_that_is_not_there_is_not_a_problem() {
+        let (servers, _) = server(vec![text(200, TOKEN), text(200, "[]")]);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(matches!(&replies[..], [Reply::Found { info: None, .. }]));
+    }
+
+    #[test]
+    fn a_search_lists_all_games() {
+        let games = r#"[{"id": 1, "name": "Doom II"}, {"id": 2, "name": "Doom 3"}]"#;
+        let (servers, _) = server(vec![text(200, TOKEN), text(200, games)]);
+        let (_dir, replies) = ask(servers, Request::Search("Doom".into()));
+        let [Reply::Candidates { text, games }] = &replies[..] else {
+            panic!("{replies:?}");
+        };
+        let games = games.as_ref().unwrap();
+        assert_eq!((text.as_str(), games.len()), ("Doom", 2));
+    }
+
+    #[test]
+    fn an_expired_token_is_replaced() {
+        let answers = vec![
+            text(200, TOKEN),
+            text(401, "{}"),
+            text(200, TOKEN),
+            text(200, DOOM),
+        ];
+        let (servers, _) = server(answers);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(is_doom(&replies), "{replies:?}");
+    }
+
+    #[test]
+    fn a_wrong_key_is_reported() {
+        let refused = text(400, r#"{"message": "invalid client"}"#);
+        let (servers, _) = server(vec![refused]);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(matches!(&replies[..], [Reply::Failed(Problem::KeyRefused)]));
+
+        let refused = || text(401, "{}");
+        let answers = vec![text(200, TOKEN), refused(), text(200, TOKEN), refused()];
+        let (servers, _) = server(answers);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(matches!(&replies[..], [Reply::Failed(Problem::KeyRefused)]));
+    }
+
+    #[test]
+    fn being_too_fast_is_tried_again() {
+        let answers = vec![text(200, TOKEN), text(429, ""), text(200, DOOM)];
+        let (servers, _) = server(answers);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(is_doom(&replies), "{replies:?}");
+    }
+
+    #[test]
+    fn no_connection_is_reported() {
+        let closed = "http://127.0.0.1:1".to_owned();
+        let servers = Servers {
+            token: closed.clone(),
+            games: closed.clone(),
+            pictures: closed,
+        };
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(matches!(
+            &replies[..],
+            [Reply::Failed(Problem::Unreachable)]
+        ));
+    }
+
+    #[test]
+    fn an_answer_that_makes_no_sense_is_reported() {
+        let (servers, _) = server(vec![text(200, TOKEN), text(200, "<html>Sorry</html>")]);
+        let (_dir, replies) = ask(servers, find_doom());
+        assert!(matches!(
+            &replies[..],
+            [Reply::Failed(Problem::Unreachable)]
+        ));
+    }
+
+    #[test]
+    fn pictures_are_kept_and_not_fetched_twice() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("picture.png");
+        let pixel = image::Rgb([200, 80, 40]);
+        image::RgbImage::from_pixel(8, 8, pixel)
+            .save(&file)
+            .unwrap();
+        let picture = fs::read(file).unwrap();
+
+        let info = GameInfo {
+            cover: Some("co1".into()),
+            gallery: vec!["lost".into(), "sc1".into()],
+            ..GameInfo::default()
+        };
+        let request = || Request::Pictures {
+            exe: "/games/doom.exe".into(),
+            info: Box::new(info.clone()),
+        };
+        let answers = vec![(200, picture.clone()), text(404, ""), (200, picture)];
+        let (servers, requests) = server(answers);
+        let folder = ArtworkFolder::new(dir.path().join("igdb"));
+        let mut client = Client::new(key(), servers);
+        // After the cover, the library can already show it.
+        let mut covers = Vec::new();
+        client.answer(request(), &folder, &mut |reply| {
+            assert!(matches!(reply, Reply::Pictures { .. }));
+            covers.push((folder.contains("co1.jpg"), folder.contains("sc1.jpg")));
+        });
+        assert_eq!(covers, [(true, false), (true, true)]);
+        let paths: Vec<_> = requests
+            .try_iter()
+            .map(|request| request.split(' ').nth(1).unwrap().to_owned())
+            .collect();
+        let expected = [
+            "/pictures/t_cover_big_2x/co1.jpg",
+            "/pictures/t_screenshot_huge/lost.jpg",
+            "/pictures/t_screenshot_huge/sc1.jpg",
+        ];
+        assert_eq!(paths, expected);
+
+        folder
+            .store_as(
+                "lost.jpg",
+                &fs::read(dir.path().join("picture.png")).unwrap(),
+            )
+            .unwrap();
+        // The server is gone, but nothing is missing any more.
+        client.answer(request(), &folder, &mut |_| {});
+        assert!(
+            info.pictures()
+                .iter()
+                .all(|id| folder.contains(&picture_file(id)))
+        );
+    }
+
+    #[test]
+    fn a_search_does_not_wait_for_other_requests() {
+        let mut waiting = VecDeque::from([find_doom(), Request::Search("Quake".into())]);
+        assert!(matches!(next(&mut waiting), Some(Request::Search(_))));
+        assert!(matches!(next(&mut waiting), Some(Request::Find { .. })));
+        assert!(next(&mut waiting).is_none());
+    }
+
+    #[test]
+    fn the_key_is_saved_and_loaded() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("data/igdb-key.json");
+        assert!(Key::load(&file).is_none());
+        key().save(&file).unwrap();
+        assert!(Key::load(&file) == Some(key()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_saved_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("igdb-key.json");
+        // What a crash could have left behind.
+        fs::write(dir.path().join("igdb-key.json.tmp"), "").unwrap();
+        key().save(&file).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_damaged_or_incomplete_key_counts_as_no_key() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("igdb-key.json");
+        for content in ["", "[]", r#"{"client_id": "a", "client_secret": ""}"#] {
+            fs::write(&file, content).unwrap();
+            assert!(Key::load(&file).is_none(), "{content}");
+        }
     }
 }

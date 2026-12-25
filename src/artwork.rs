@@ -1,10 +1,11 @@
-//! The pictures chosen for games.
+//! The pictures of games, both chosen and downloaded ones.
 //!
 //! The launcher keeps its own copies, so the originals can be moved or deleted.
 
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -66,6 +67,18 @@ impl ArtworkFolder {
         let name = format!("{:016x}.jpg", hasher.finish());
         files::replace(&self.0.join(&name), &content)?;
         Ok(name)
+    }
+
+    /// Keeps a downloaded picture as it is, but refuses what cannot be shown.
+    pub fn store_as(&self, name: &str, content: &[u8]) -> ImageResult<()> {
+        image::load_from_memory(content)?;
+        let file = self.file(name).ok_or(io::ErrorKind::InvalidFilename);
+        let file = file.map_err(io::Error::from)?;
+        Ok(files::replace(&file, content)?)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.file(name).is_some_and(|file| file.is_file())
     }
 
     pub fn load(&self, name: &str) -> Option<RgbImage> {
@@ -183,5 +196,27 @@ mod tests {
         folder.delete("../library.json");
         folder.delete(other.to_str().unwrap());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn damaged_downloads_are_refused() {
+        let (dir, folder) = folder();
+        let file = dir.path().join("whole.jpg");
+        RgbImage::from_pixel(64, 64, Rgb([200, 80, 40]))
+            .save(&file)
+            .unwrap();
+        let whole = fs::read(file).unwrap();
+        for damaged in [
+            &b"<html>Not found</html>"[..],
+            b"",
+            &whole[..whole.len() / 4],
+        ] {
+            assert!(folder.store_as("co1.jpg", damaged).is_err());
+            assert!(!folder.contains("co1.jpg"));
+        }
+        folder.store_as("co1.jpg", &whole).unwrap();
+        assert!(folder.contains("co1.jpg"));
+        assert!(folder.load("co1.jpg").is_some());
+        assert!(folder.store_as("../co1.jpg", &whole).is_err());
     }
 }
