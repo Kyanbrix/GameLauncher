@@ -1,0 +1,1083 @@
+use std::time::Duration;
+
+use egui_kittest::{Harness, kittest::Queryable};
+use tempfile::{TempDir, tempdir};
+
+use super::*;
+use crate::{art::luminance, artwork, password::AdminPassword, playtime, running};
+
+/// The launcher with these games already saved. Their files do not exist.
+fn launcher(names: &[&str]) -> (TempDir, Harness<'static, App>) {
+    let dir = tempdir().unwrap();
+    let (mut library, _) = Library::load(dir.path().join("library.json"));
+    for name in names {
+        library.add(Game {
+            name: (*name).to_owned(),
+            exe: format!("/nowhere/{name}.exe").into(),
+            ..Game::default()
+        });
+    }
+    library.save().unwrap();
+    let harness = open(&dir);
+    (dir, harness)
+}
+
+fn open(dir: &TempDir) -> Harness<'static, App> {
+    let folder = dir.path().to_owned();
+    Harness::builder()
+        .with_size([1200.0, 720.0])
+        // Fast enough for double-clicks, with time for the scene to fade.
+        .with_step_dt(0.05)
+        .with_max_steps(40)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, &folder))
+}
+
+/// The launcher with an admin password, showing the unlocked Admin tab.
+fn unlocked(names: &[&str]) -> (TempDir, Harness<'static, App>) {
+    let (dir, mut harness) = launcher(names);
+    set_password(&dir);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD]);
+    (dir, harness)
+}
+
+const PASSWORD: &str = "open sesame";
+
+fn set_password(dir: &TempDir) {
+    saved_password(dir).create(PASSWORD).unwrap();
+}
+
+fn saved_password(dir: &TempDir) -> AdminPassword {
+    AdminPassword::new(dir.path().join("admin-password"))
+}
+
+fn click(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_label(label).click();
+    harness.run();
+}
+
+/// Types into the focused field and the ones after it, then presses Enter.
+fn fill_in(harness: &mut Harness<'_, App>, values: &[&str]) {
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        harness.event(egui::Event::Text((*value).into()));
+        harness.run();
+    }
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+}
+
+fn is_shown(harness: &Harness<'_, App>, label: &str) -> bool {
+    harness.query_by_label(label).is_some()
+}
+
+#[test]
+fn the_games_tab_only_lets_you_play() {
+    let (_dir, harness) = launcher(&["Doom"]);
+    assert!(is_shown(&harness, "Play Doom"));
+    assert!(!is_shown(&harness, "Edit"));
+    assert!(!is_shown(&harness, "Add app"));
+}
+
+#[test]
+fn an_empty_games_tab_points_to_the_admin_tab() {
+    let (_dir, harness) = launcher(&[]);
+    harness.get_by_label("Press the gear at the bottom left to add some.");
+    assert!(!is_shown(&harness, "Add app"));
+}
+
+#[test]
+fn the_first_visit_to_admin_creates_the_password() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    click(&mut harness, "Admin");
+    assert!(!is_shown(&harness, "Add app"));
+    fill_in(&mut harness, &[PASSWORD, PASSWORD]);
+    harness.get_by_label("Add app");
+    harness.get_by_label("Edit");
+    saved_password(&dir).check(PASSWORD).unwrap();
+}
+
+#[test]
+fn a_mistyped_new_password_is_not_saved() {
+    let (dir, mut harness) = launcher(&[]);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD, "open sesami"]);
+    harness.get_by_label("The two passwords are different.");
+    assert!(!is_shown(&harness, "Add app"));
+    assert!(!saved_password(&dir).is_set());
+}
+
+#[test]
+fn a_wrong_password_keeps_admin_locked() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    set_password(&dir);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &["guess"]);
+    harness.get_by_label("That password is not correct.");
+    assert!(!is_shown(&harness, "Add app"));
+    assert!(!is_shown(&harness, "Edit"));
+    // The field is ready for another try.
+    fill_in(&mut harness, &[PASSWORD]);
+    harness.get_by_label("Add app");
+}
+
+#[test]
+fn leaving_the_admin_tab_locks_it() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    harness.get_by_label("Add app");
+    click(&mut harness, "Apps");
+    assert!(!is_shown(&harness, "Edit"));
+    click(&mut harness, "Admin");
+    assert!(!is_shown(&harness, "Add app"));
+    harness.get_by_label("Unlock");
+}
+
+#[test]
+fn files_picked_after_leaving_admin_are_not_added() {
+    let (dir, mut harness) = unlocked(&[]);
+    let (sender, receiver) = mpsc::channel();
+    harness.state_mut().picker = Some(receiver);
+    click(&mut harness, "Apps");
+    let _ = sender.send(vec!["/nowhere/Doom.exe".into()]);
+    harness.run();
+    assert!(!is_shown(&harness, "Doom"));
+    assert!(saved_names(&dir).is_empty());
+}
+
+#[test]
+fn the_password_can_be_changed() {
+    let (dir, mut harness) = unlocked(&[]);
+    click(&mut harness, "Change password");
+    fill_in(&mut harness, &[PASSWORD, "new secret", "new secret"]);
+    harness.get_by_label("Password changed.");
+    saved_password(&dir).check("new secret").unwrap();
+    harness.get_by_label("Add app");
+}
+
+fn saved_names(dir: &TempDir) -> Vec<String> {
+    let (library, _) = Library::load(dir.path().join("library.json"));
+    library.games().iter().map(|g| g.name.clone()).collect()
+}
+
+fn add(harness: &mut Harness<'_, App>, paths: &[&str]) {
+    let ctx = harness.ctx.clone();
+    let paths = paths.iter().map(PathBuf::from).collect();
+    harness.state_mut().add_games(&ctx, paths);
+    harness.run();
+}
+
+#[test]
+fn an_empty_library_invites_you_to_add_a_game() {
+    let (_dir, harness) = unlocked(&[]);
+    harness.get_by_label("Add your first app");
+    harness.get_by_label("Add app");
+}
+
+#[test]
+fn playing_a_missing_game_explains_the_problem() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    harness.get_by_label("Play Doom").click();
+    harness.run();
+    harness.get_by_label_contains("Could not start Doom");
+}
+
+#[test]
+fn added_games_are_shown_and_saved() {
+    let (dir, mut harness) = unlocked(&[]);
+    add(&mut harness, &["/nowhere/Doom.exe"]);
+    harness.get_by_label("Doom");
+    harness.get_by_label("Added Doom.");
+    assert_eq!(saved_names(&dir), ["Doom"]);
+}
+
+#[test]
+fn adding_a_game_twice_says_so() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    add(&mut harness, &["/nowhere/Doom.exe"]);
+    harness.get_by_label("Doom is already in your library.");
+    add(&mut harness, &["/nowhere/Doom.exe", "/nowhere/Braid.exe"]);
+    harness.get_by_label("Added Braid. 1 app was already in your library.");
+    assert_eq!(saved_names(&dir), ["Braid", "Doom"]);
+}
+
+#[test]
+fn every_saved_game_can_be_selected() {
+    let (_dir, mut harness) = launcher(&["Doom", "Braid"]);
+    // The first game is on stage from the start.
+    harness.get_by_label("Braid");
+    harness.get_by_label("Play Braid");
+    click(&mut harness, "Select Doom");
+    harness.get_by_label("Doom");
+    harness.get_by_label("Play Doom");
+    assert!(!is_shown(&harness, "Play Braid"));
+}
+
+#[test]
+fn double_clicking_a_game_plays_it() {
+    let (_dir, mut harness) = launcher(&["Doom", "Braid"]);
+    harness.get_by_label("Select Doom").click();
+    harness.get_by_label("Select Doom").click();
+    harness.run();
+    harness.get_by_label_contains("Could not start Doom");
+}
+
+#[test]
+fn games_can_be_chosen_and_played_with_the_keyboard() {
+    let (_dir, mut harness) = launcher(&["A", "B", "C"]);
+    let mut press = |key| {
+        harness.key_press(key);
+        harness.run();
+    };
+    press(egui::Key::ArrowRight);
+    press(egui::Key::ArrowRight);
+    press(egui::Key::ArrowRight); // Stops at the last game.
+    press(egui::Key::ArrowLeft);
+    press(egui::Key::Enter);
+    harness.get_by_label_contains("Could not start B");
+}
+
+#[test]
+fn up_and_down_move_between_rows() {
+    let names: Vec<_> = (10..60).map(|n| n.to_string()).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let (_dir, mut harness) = launcher(&names);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run();
+    let below = harness.state().selected_game().unwrap().name.clone();
+    let first = harness.get_by_label("Select 10").rect();
+    let second = harness.get_by_label(&format!("Select {below}")).rect();
+    assert_eq!(first.left(), second.left());
+    assert!(second.top() >= first.bottom());
+    harness.key_press(egui::Key::ArrowUp);
+    harness.run();
+    harness.get_by_label("Play 10");
+}
+
+#[test]
+fn everything_fits_in_the_smallest_window() {
+    let (_dir, mut harness) = unlocked(&["A game with a really long name that never seems to end"]);
+    let size = Vec2::from(MIN_WINDOW_SIZE);
+    harness.set_size(size);
+    harness.run();
+    let window = Rect::from_min_size(egui::Pos2::ZERO, size);
+    let labels = [
+        "Apps",
+        "Admin",
+        "Change password",
+        "Add app",
+        "Edit",
+        "Remove",
+    ];
+    let rects = labels.map(|label| harness.get_by_label(label).rect());
+    for (index, rect) in rects.iter().enumerate() {
+        assert!(window.contains_rect(*rect), "{}: {rect}", labels[index]);
+        for other in &rects[..index] {
+            assert!(
+                !rect.intersects(*other),
+                "{}: {rect} {other}",
+                labels[index]
+            );
+        }
+    }
+    // The icon is at the right end of the stage.
+    let content = size.x - 208.0 - 2.0 * MARGIN;
+    let icon_left = size.x - MARGIN - icon_space(vec2(content, 211.0));
+    assert!(rects[5].right() < icon_left, "{} {icon_left}", rects[5]);
+    let tile = harness.get_by_label_contains("Select A game").rect();
+    assert!(window.contains_rect(tile), "{tile}");
+    assert!(tile.top() >= rects[4].bottom(), "{tile}");
+}
+
+#[test]
+fn a_game_can_be_renamed() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Edit");
+    // The old name is selected, so typing replaces it.
+    harness.event(egui::Event::Text("Doom Eternal".into()));
+    harness.run();
+    click(&mut harness, "Save changes");
+    harness.get_by_label("Doom Eternal");
+    assert_eq!(saved_names(&dir), ["Doom Eternal"]);
+}
+
+#[test]
+fn a_rename_can_be_cancelled() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Edit");
+    harness.event(egui::Event::Text("Oops".into()));
+    harness.run();
+    click(&mut harness, "Cancel");
+    harness.get_by_label("Doom");
+    assert!(!is_shown(&harness, "Save changes"));
+    assert_eq!(saved_names(&dir), ["Doom"]);
+}
+
+#[test]
+fn confirming_a_rename_with_enter_does_not_start_the_game() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Edit");
+    fill_in(&mut harness, &["Quake"]);
+    harness.get_by_label("Quake");
+    assert!(harness.query_by_label_contains("Could not start").is_none());
+}
+
+#[test]
+fn a_game_can_be_removed() {
+    let (dir, mut harness) = unlocked(&["Doom", "Braid"]);
+    click(&mut harness, "Select Doom");
+    click(&mut harness, "Remove");
+    assert_eq!(saved_names(&dir), ["Braid", "Doom"]);
+    click(&mut harness, "Remove app");
+    assert!(!is_shown(&harness, "Select Doom"));
+    harness.get_by_label("Play Braid");
+    assert_eq!(saved_names(&dir), ["Braid"]);
+}
+
+#[test]
+fn a_removal_can_be_cancelled() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Remove");
+    click(&mut harness, "Cancel");
+    harness.get_by_label("Play Doom");
+    assert_eq!(saved_names(&dir), ["Doom"]);
+}
+
+#[test]
+fn a_newly_added_game_goes_on_stage() {
+    let (_dir, mut harness) = unlocked(&["Braid"]);
+    add(&mut harness, &["/nowhere/Doom.exe"]);
+    harness.get_by_label("Play Doom");
+}
+
+#[test]
+fn apps_are_at_the_top_of_the_left_panel_and_admin_at_the_bottom() {
+    let (_dir, harness) = with_sections();
+    let window = harness.ctx.content_rect();
+    let apps = harness.get_by_label("Apps").rect();
+    let section = harness.get_by_label("Racing").rect();
+    let admin = harness.get_by_label("Admin").rect();
+    assert!(apps.top() < 40.0, "{apps}");
+    assert!(section.top() >= apps.bottom(), "{section}");
+    assert!(window.bottom() - admin.bottom() < 40.0, "{admin}");
+    let play = harness.get_by_label("Play Braid").rect();
+    assert!(play.left() > apps.right().max(admin.right()));
+}
+
+#[test]
+fn admin_stays_in_reach_with_many_sections() {
+    let (dir, _) = with_sections();
+    let (mut library, _) = Library::load(dir.path().join("library.json"));
+    for number in 0..40 {
+        library.add_section(&format!("Section {number}"));
+    }
+    library.save().unwrap();
+    let mut harness = open(&dir);
+    unlock(&dir, &mut harness);
+    let window = harness.ctx.content_rect();
+    assert!(window.contains_rect(harness.get_by_label("Admin").rect()));
+}
+
+/// Doom is in Racing, Braid has no section and Kids is empty.
+fn use_sections(dir: &TempDir) {
+    let (mut library, _) = Library::load(dir.path().join("library.json"));
+    library.add_section("Racing");
+    library.add_section("Kids");
+    library.move_to_section(Path::new("/nowhere/Doom.exe"), Some("Racing"));
+    library.save().unwrap();
+}
+
+fn with_sections() -> (TempDir, Harness<'static, App>) {
+    let (dir, _) = launcher(&["Doom", "Braid"]);
+    use_sections(&dir);
+    let harness = open(&dir);
+    (dir, harness)
+}
+
+fn unlock(dir: &TempDir, harness: &mut Harness<'_, App>) {
+    set_password(dir);
+    click(harness, "Admin");
+    fill_in(harness, &[PASSWORD]);
+}
+
+fn saved_library(dir: &TempDir) -> Library {
+    Library::load(dir.path().join("library.json")).0
+}
+
+fn saved_section(dir: &TempDir, name: &str) -> Option<String> {
+    let library = saved_library(dir);
+    let game = library.games().iter().find(|g| g.name == name);
+    game.unwrap().section.clone()
+}
+
+#[test]
+fn a_section_shows_only_its_games() {
+    let (_dir, mut harness) = with_sections();
+    click(&mut harness, "Racing");
+    harness.get_by_label("Play Doom");
+    assert!(!is_shown(&harness, "Select Braid"));
+    click(&mut harness, "All apps");
+    harness.get_by_label("Select Braid");
+    harness.get_by_label("Select Doom");
+}
+
+#[test]
+fn the_keyboard_works_after_clicking_a_section() {
+    let (_dir, mut harness) = with_sections();
+    click(&mut harness, "Racing");
+    click(&mut harness, "All apps");
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("Could not start Doom");
+}
+
+#[test]
+fn players_cannot_change_sections_or_see_empty_ones() {
+    let (_dir, mut harness) = with_sections();
+    click(&mut harness, "Racing");
+    assert!(!is_shown(&harness, "Kids"));
+    assert!(!is_shown(&harness, "Add section"));
+    assert!(!is_shown(&harness, "Options for Racing"));
+}
+
+#[test]
+fn admin_can_add_a_section() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Add section");
+    fill_in(&mut harness, &["Racing"]);
+    harness.get_by_label("Racing");
+    harness.get_by_label("Racing is empty");
+    assert_eq!(saved_library(&dir).sections(), ["Racing"]);
+}
+
+#[test]
+fn a_section_name_that_is_taken_is_refused() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Add section");
+    fill_in(&mut harness, &["racing"]);
+    harness.get_by_label("There is already a section with that name.");
+    click(&mut harness, "Cancel");
+    assert_eq!(saved_library(&dir).sections(), ["Kids", "Racing"]);
+}
+
+#[test]
+fn a_game_can_be_moved_to_a_section() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Select Braid");
+    click(&mut harness, "Edit");
+    click(&mut harness, "Section Kids");
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_section(&dir, "Braid").as_deref(), Some("Kids"));
+    click(&mut harness, "Kids");
+    harness.get_by_label("Play Braid");
+    click(&mut harness, "Edit");
+    click(&mut harness, "No section");
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_section(&dir, "Braid"), None);
+}
+
+#[test]
+fn games_added_inside_a_section_belong_to_it() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Kids");
+    add(&mut harness, &["/nowhere/Lego.exe"]);
+    harness.get_by_label("Play Lego");
+    assert_eq!(saved_section(&dir, "Lego").as_deref(), Some("Kids"));
+}
+
+#[test]
+fn a_section_can_be_renamed() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Racing");
+    click(&mut harness, "Options for Racing");
+    click(&mut harness, "Rename section");
+    fill_in(&mut harness, &["Cars"]);
+    harness.get_by_label("Cars");
+    harness.get_by_label("Play Doom");
+    assert_eq!(saved_library(&dir).sections(), ["Cars", "Kids"]);
+    assert_eq!(saved_section(&dir, "Doom").as_deref(), Some("Cars"));
+}
+
+#[test]
+fn deleting_a_section_keeps_its_games() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Racing");
+    click(&mut harness, "Options for Racing");
+    click(&mut harness, "Delete section");
+    assert_eq!(saved_library(&dir).sections(), ["Kids", "Racing"]);
+    click(&mut harness, "Delete section");
+    assert!(!is_shown(&harness, "Racing"));
+    harness.get_by_label("Select Doom");
+    assert_eq!(saved_library(&dir).sections(), ["Kids"]);
+    assert_eq!(saved_names(&dir), ["Braid", "Doom"]);
+}
+
+#[test]
+fn leaving_admin_from_an_empty_section_shows_all_games() {
+    let (dir, mut harness) = with_sections();
+    unlock(&dir, &mut harness);
+    click(&mut harness, "Kids");
+    click(&mut harness, "Apps");
+    harness.get_by_label("Select Doom");
+    harness.get_by_label("Select Braid");
+}
+
+fn set_running(harness: &mut Harness<'_, App>, names: &[&str]) {
+    let now = playtime::now();
+    let programs: Vec<_> = names.iter().map(|name| (*name, now)).collect();
+    observe(harness, now, &programs);
+}
+
+/// Pretends that these apps are running at that time, each since its own start.
+fn observe(harness: &mut Harness<'_, App>, time: u64, programs: &[(&str, u64)]) {
+    let identity = |name: &str| running::identity(Path::new(&format!("/nowhere/{name}.exe")));
+    let programs = programs
+        .iter()
+        .map(|(name, start)| (identity(name), *start));
+    let programs = programs.collect();
+    harness.state_mut().observe(Observation { time, programs });
+    // The indicator never stops moving, so do not wait for that.
+    harness.run_steps(10);
+}
+
+#[test]
+fn a_running_app_is_marked() {
+    let (_dir, mut harness) = launcher(&["Doom", "Braid"]);
+    set_running(&mut harness, &["Doom"]);
+    harness.get_by_label("Select Doom (running)");
+    harness.get_by_label("Select Braid");
+    harness.get_by_label("Play Braid");
+    harness.get_by_label("Select Doom (running)").click();
+    harness.run_steps(10);
+    harness.get_by_label("Doom is running");
+    assert!(!is_shown(&harness, "Play Doom"));
+
+    set_running(&mut harness, &[]);
+    harness.get_by_label("Select Doom");
+    harness.get_by_label("Play Doom");
+}
+
+#[test]
+fn a_running_app_is_not_started_again() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    set_running(&mut harness, &["Doom"]);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(5);
+    harness.get_by_label("Doom is already running.");
+}
+
+#[test]
+fn a_starting_app_becomes_a_running_one() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    let doom = harness.state().selected_game().unwrap().clone();
+    harness.state_mut().mark_as_starting(&doom);
+    harness.run_steps(5);
+    harness.get_by_label("Doom is starting");
+    harness.get_by_label("Starting Doom…");
+    set_running(&mut harness, &["Doom"]);
+    harness.get_by_label("Doom is running");
+    assert!(!is_shown(&harness, "Starting Doom…"));
+}
+
+#[test]
+fn an_app_that_never_shows_up_can_be_started_again() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    let doom = harness.state().selected_game().unwrap().clone();
+    harness.state_mut().mark_as_starting(&doom);
+    let steps = (START_TIMEOUT.as_secs_f32() / 0.05) as usize;
+    harness.run_steps(steps - 5);
+    harness.get_by_label("Doom is starting");
+    harness.run_steps(15);
+    harness.get_by_label("Play Doom");
+}
+
+#[test]
+fn the_indicator_rests_while_you_play() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    set_running(&mut harness, &["Doom"]);
+    let delay = |harness: &Harness<'_, App>| {
+        harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    assert!(delay(&harness) < Duration::from_secs(1));
+    harness.input_mut().focused = false;
+    harness.event(egui::Event::WindowFocused(false));
+    harness.run_steps(10);
+    assert!(delay(&harness) >= Duration::from_secs(1));
+}
+
+fn saved_game(dir: &TempDir, name: &str) -> Game {
+    let library = saved_library(dir);
+    let game = library.games().iter().find(|game| game.name == name);
+    game.unwrap().clone()
+}
+
+#[test]
+fn playtime_is_counted_while_an_app_runs() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    harness.get_by_label("No playtime yet");
+    let end = playtime::now();
+    let start = end - 90 * 60;
+    for time in (start..end).step_by(60) {
+        observe(&mut harness, time, &[("Doom", start)]);
+    }
+    harness.get_by_label("89 minutes played");
+    observe(&mut harness, end, &[]);
+    harness.get_by_label("90 minutes played, last played just now");
+    let game = saved_game(&dir, "Doom");
+    assert_eq!((game.playtime, game.last_played), (90 * 60, Some(end)));
+}
+
+#[test]
+fn playtime_is_saved_while_the_app_still_runs() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    observe(&mut harness, 1000, &[("Doom", 1000)]);
+    observe(&mut harness, 1060, &[("Doom", 1000)]);
+    assert_eq!(saved_game(&dir, "Doom").playtime, 60);
+}
+
+#[test]
+fn playing_goes_on_while_the_launcher_is_closed() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    observe(&mut harness, 1000, &[("Doom", 1000)]);
+    observe(&mut harness, 1060, &[("Doom", 1000)]);
+    drop(harness);
+    let mut harness = open(&dir);
+    observe(&mut harness, 8200, &[("Doom", 1000)]);
+    assert_eq!(saved_game(&dir, "Doom").playtime, 7200);
+}
+
+#[test]
+fn time_asleep_is_not_playtime() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    let night = 8 * 60 * 60;
+    observe(&mut harness, 1000, &[("Doom", 1000)]);
+    observe(&mut harness, 1060, &[("Doom", 1000)]);
+    observe(&mut harness, 1060 + night, &[("Doom", 1000)]);
+    observe(&mut harness, 1120 + night, &[]);
+    assert_eq!(saved_game(&dir, "Doom").playtime, 120);
+}
+
+/// The launcher with Doom played after Braid, and Celeste never.
+fn with_recents() -> (TempDir, Harness<'static, App>) {
+    let (dir, mut harness) = launcher(&["Braid", "Celeste", "Doom"]);
+    observe(&mut harness, 1000, &[("Braid", 1000)]);
+    observe(&mut harness, 1060, &[("Doom", 1060)]);
+    observe(&mut harness, 1120, &[]);
+    (dir, harness)
+}
+
+#[test]
+fn recently_played_shows_the_latest_first() {
+    let (_dir, mut harness) = with_recents();
+    click(&mut harness, "Recently played");
+    assert!(!is_shown(&harness, "Select Celeste"));
+    let doom = harness.get_by_label("Select Doom").rect();
+    let braid = harness.get_by_label("Select Braid").rect();
+    assert!(doom.right() < braid.left(), "{doom} {braid}");
+    click(&mut harness, "All apps");
+    harness.get_by_label("Select Celeste");
+}
+
+#[test]
+fn recently_played_is_hidden_until_something_was_played() {
+    let (_dir, harness) = launcher(&["Doom"]);
+    assert!(!is_shown(&harness, "Recently played"));
+}
+
+#[test]
+fn an_app_added_from_recently_played_is_shown() {
+    let (_dir, mut harness) = with_recents();
+    click(&mut harness, "Recently played");
+    add(&mut harness, &["/games/hades.exe"]);
+    harness.get_by_label("Play hades");
+}
+
+#[test]
+fn recently_played_closes_when_its_last_app_is_removed() {
+    let (_dir, mut harness) = unlocked(&["Braid", "Doom"]);
+    observe(&mut harness, 1000, &[("Doom", 1000)]);
+    observe(&mut harness, 1060, &[]);
+    click(&mut harness, "Recently played");
+    click(&mut harness, "Remove");
+    click(&mut harness, "Remove app");
+    harness.get_by_label("Play Braid");
+    assert!(!is_shown(&harness, "Recently played"));
+}
+
+/// Pretends that this file was chosen in the open Edit dialog.
+fn pick_picture(harness: &mut Harness<'_, App>, file: &Path) {
+    pick(harness, Some(artwork::read(file)));
+}
+
+fn pick(harness: &mut Harness<'_, App>, picked: artwork_field::Picked) {
+    let Some(Dialog::EditGame { artwork, .. }) = &mut harness.state_mut().dialog else {
+        panic!("the Edit dialog is not open");
+    };
+    let (sender, receiver) = mpsc::channel();
+    artwork.picker = Some(receiver);
+    sender.send(picked).unwrap();
+    harness.run();
+}
+
+fn picture(dir: &TempDir, color: [u8; 3]) -> PathBuf {
+    let file = dir.path().join("picture.png");
+    let picture = image::RgbImage::from_pixel(64, 36, image::Rgb(color));
+    picture.save(&file).unwrap();
+    file
+}
+
+fn stored_pictures(dir: &TempDir) -> usize {
+    std::fs::read_dir(dir.path().join("artwork")).map_or(0, Iterator::count)
+}
+
+fn has_cover(harness: &Harness<'_, App>, name: &str) -> bool {
+    let exe = PathBuf::from(format!("/nowhere/{name}.exe"));
+    harness.state().art[&exe].cover.is_some()
+}
+
+/// The unlocked launcher, with a picture for Doom.
+fn with_picture() -> (TempDir, Harness<'static, App>) {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    click(&mut harness, "Edit");
+    harness.get_by_label("No picture");
+    pick_picture(&mut harness, &picture(&dir, [200, 80, 40]));
+    harness.get_by_label("New picture");
+    click(&mut harness, "Save changes");
+    (dir, harness)
+}
+
+#[test]
+fn a_picture_stays_after_the_original_is_deleted() {
+    let (dir, harness) = with_picture();
+    assert!(has_cover(&harness, "Doom"));
+    drop(harness);
+    std::fs::remove_file(dir.path().join("picture.png")).unwrap();
+    assert!(has_cover(&open(&dir), "Doom"));
+}
+
+#[test]
+fn a_new_picture_replaces_the_old_one() {
+    let (dir, mut harness) = with_picture();
+    let old = saved_game(&dir, "Doom").artwork;
+    click(&mut harness, "Edit");
+    harness.get_by_label("Current picture");
+    pick_picture(&mut harness, &picture(&dir, [20, 80, 240]));
+    click(&mut harness, "Save changes");
+    assert_ne!(saved_game(&dir, "Doom").artwork, old);
+    assert_eq!(stored_pictures(&dir), 1);
+}
+
+#[test]
+fn saving_other_changes_or_the_same_picture_keeps_it() {
+    let (dir, mut harness) = with_picture();
+    click(&mut harness, "Edit");
+    click(&mut harness, "Save changes");
+    assert!(has_cover(&harness, "Doom"));
+    click(&mut harness, "Edit");
+    pick_picture(&mut harness, &picture(&dir, [200, 80, 40]));
+    click(&mut harness, "Save changes");
+    assert_eq!(stored_pictures(&dir), 1);
+    assert!(has_cover(&open(&dir), "Doom"));
+}
+
+#[test]
+fn a_picture_can_be_removed() {
+    let (dir, mut harness) = with_picture();
+    click(&mut harness, "Edit");
+    click(&mut harness, "Remove picture");
+    harness.get_by_label("No picture");
+    click(&mut harness, "Save changes");
+    assert!(!has_cover(&harness, "Doom"));
+    assert_eq!(saved_game(&dir, "Doom").artwork, None);
+    assert_eq!(stored_pictures(&dir), 0);
+}
+
+#[test]
+fn removing_an_app_also_removes_its_picture() {
+    let (dir, mut harness) = with_picture();
+    click(&mut harness, "Remove");
+    click(&mut harness, "Remove app");
+    assert_eq!(stored_pictures(&dir), 0);
+}
+
+#[test]
+fn cancelling_keeps_the_picture_as_it_was() {
+    let (dir, mut harness) = with_picture();
+    let old = saved_game(&dir, "Doom").artwork;
+    click(&mut harness, "Edit");
+    click(&mut harness, "Remove picture");
+    click(&mut harness, "Cancel");
+    assert!(has_cover(&harness, "Doom"));
+    assert_eq!(saved_game(&dir, "Doom").artwork, old);
+}
+
+#[test]
+fn a_file_that_is_no_picture_is_explained() {
+    let (dir, mut harness) = with_picture();
+    let file = dir.path().join("notes.png");
+    std::fs::write(&file, "not a picture").unwrap();
+    click(&mut harness, "Edit");
+    pick_picture(&mut harness, &file);
+    harness.get_by_label("That picture could not be opened. Try a PNG, JPEG or WebP file.");
+    harness.get_by_label("Current picture");
+    // Closing the file picker without choosing one changes nothing.
+    pick(&mut harness, None);
+    harness.get_by_label("Current picture");
+}
+
+#[test]
+fn a_missing_picture_does_not_stop_the_launcher() {
+    let (dir, harness) = with_picture();
+    drop(harness);
+    std::fs::remove_dir_all(dir.path().join("artwork")).unwrap();
+    let harness = open(&dir);
+    assert!(!has_cover(&harness, "Doom"));
+    harness.get_by_label("Play Doom");
+}
+
+#[test]
+fn the_edit_dialog_fits_in_the_smallest_window() {
+    let (dir, _) = launcher(&["Doom"]);
+    let mut library = saved_library(&dir);
+    for number in 0..30 {
+        library.add_section(&format!("Section {number}"));
+    }
+    library.save().unwrap();
+    let mut harness = open(&dir);
+    unlock(&dir, &mut harness);
+    harness.set_size(Vec2::from(MIN_WINDOW_SIZE));
+    harness.run();
+    click(&mut harness, "Edit");
+    let window = harness.ctx.content_rect();
+    for label in ["Edit app", "Save changes", "Cancel"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(window.shrink(16.0).contains_rect(rect), "{label}: {rect}");
+    }
+}
+
+const OLD: &str = "version-f00000000000000f";
+const NEW: &str = "version-0123456789abcdef";
+
+fn roblox(dir: &TempDir, version: &str) -> PathBuf {
+    let folder = dir.path().join("Versions").join(version);
+    folder.join("RobloxPlayerBeta.exe")
+}
+
+/// Pretends that Roblox installs this version.
+fn install(dir: &TempDir, version: &str) -> PathBuf {
+    // Long enough for a different creation time.
+    thread::sleep(Duration::from_millis(30));
+    let exe = roblox(dir, version);
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "").unwrap();
+    exe
+}
+
+fn uninstall(dir: &TempDir, version: &str) {
+    std::fs::remove_dir_all(roblox(dir, version).parent().unwrap()).unwrap();
+}
+
+/// The launcher with the old version of Roblox, played for an hour, and Doom.
+fn with_roblox() -> (TempDir, Harness<'static, App>) {
+    let (dir, _) = launcher(&["Doom"]);
+    let exe = install(&dir, OLD);
+    let mut library = saved_library(&dir);
+    library.add(Game {
+        name: "Roblox".into(),
+        exe: exe.clone(),
+        ..Game::default()
+    });
+    library.record_play(&exe, 1000, 4600);
+    library.save().unwrap();
+    let mut harness = open(&dir);
+    click(&mut harness, "Select Roblox");
+    (dir, harness)
+}
+
+/// Pretends that this version of Roblox is running.
+fn observe_roblox(dir: &TempDir, harness: &mut Harness<'_, App>, version: &str, time: u64) {
+    let programs = [(running::identity(&roblox(dir, version)), time)].into();
+    harness.state_mut().observe(Observation { time, programs });
+    harness.run_steps(10);
+}
+
+#[test]
+fn an_updated_app_is_found_when_the_launcher_opens() {
+    let (dir, harness) = with_roblox();
+    drop(harness);
+    let new = install(&dir, NEW);
+    uninstall(&dir, OLD);
+    let harness = open(&dir);
+    harness.get_by_label("Select Roblox");
+    let game = saved_game(&dir, "Roblox");
+    assert_eq!((game.exe, game.playtime), (new.clone(), 3600));
+    assert!(harness.state().art.contains_key(&new));
+}
+
+/// Roblox updates itself after it was started, and then starts the new version.
+#[test]
+fn an_app_that_updates_while_starting_is_followed() {
+    let (dir, mut harness) = with_roblox();
+    observe_roblox(&dir, &mut harness, OLD, 10_000);
+    harness.get_by_label("Roblox is running");
+    observe(&mut harness, 10_010, &[]);
+    let new = install(&dir, NEW);
+    uninstall(&dir, OLD);
+    observe_roblox(&dir, &mut harness, NEW, 10_020);
+    // It is still the selected app.
+    harness.get_by_label("Roblox is running");
+    observe(&mut harness, 10_080, &[]);
+    harness.get_by_label("Play Roblox");
+    let game = saved_game(&dir, "Roblox");
+    assert_eq!((game.exe, game.playtime), (new, 3600 + 10 + 60));
+}
+
+#[test]
+fn an_updated_app_keeps_its_picture() {
+    let (dir, mut harness) = with_roblox();
+    set_password(&dir);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD]);
+    click(&mut harness, "Edit");
+    pick_picture(&mut harness, &picture(&dir, [200, 80, 40]));
+    click(&mut harness, "Save changes");
+    let new = install(&dir, NEW);
+    observe_roblox(&dir, &mut harness, NEW, 10_000);
+    assert!(harness.state().art[&new].cover.is_some());
+    assert_eq!(stored_pictures(&dir), 1);
+}
+
+#[test]
+fn an_update_during_editing_does_not_lose_the_changes() {
+    let (dir, mut harness) = with_roblox();
+    set_password(&dir);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD]);
+    click(&mut harness, "Edit");
+    let new = install(&dir, NEW);
+    observe_roblox(&dir, &mut harness, NEW, 10_000);
+    harness.event(egui::Event::Text("Blocks".into()));
+    harness.run_steps(5);
+    harness.get_by_label("Save changes").click();
+    harness.run_steps(5);
+    assert_eq!(saved_game(&dir, "Blocks").exe, new);
+}
+
+#[test]
+fn another_version_of_an_app_is_not_added_twice() {
+    let (dir, mut harness) = with_roblox();
+    let new = install(&dir, NEW);
+    for exe in [new, roblox(&dir, OLD)] {
+        add(&mut harness, &[exe.to_str().unwrap()]);
+        harness.get_by_label("Roblox is already in your library.");
+        assert_eq!(saved_names(&dir), ["Doom", "Roblox"]);
+    }
+}
+
+/// From before the launcher could follow updates.
+#[test]
+fn two_saved_versions_of_an_app_are_both_kept() {
+    let (dir, _) = with_roblox();
+    let mut library = saved_library(&dir);
+    library.add(Game {
+        name: "Roblox new".into(),
+        exe: install(&dir, NEW),
+        ..Game::default()
+    });
+    library.save().unwrap();
+    open(&dir);
+    assert_eq!(saved_names(&dir), ["Doom", "Roblox", "Roblox new"]);
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "starts Wine's bundled Minesweeper"]
+fn play_starts_the_updated_app() {
+    let (dir, mut harness) = with_roblox();
+    let new = install(&dir, NEW);
+    std::fs::copy(
+        "/opt/wine-stable/lib/wine/x86_64-windows/winemine.exe",
+        &new,
+    )
+    .unwrap();
+    uninstall(&dir, OLD);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().watch_running_programs(&ctx);
+    harness.get_by_label("Play Roblox").click();
+    let start = std::time::Instant::now();
+    while !is_shown(&harness, "Roblox is running") && start.elapsed().as_secs() < 20 {
+        thread::sleep(Duration::from_millis(100));
+        harness.step();
+    }
+    let is_running = is_shown(&harness, "Roblox is running");
+    // Wine writes the path in its own way, but this test's folder is in it.
+    let folder = dir.path().file_name().unwrap();
+    let mut stop = std::process::Command::new("pkill");
+    stop.arg("-f").arg(folder).status().unwrap();
+    assert!(is_running);
+    assert_eq!(saved_game(&dir, "Roblox").exe, new);
+}
+
+/// Even with the worst possible picture.
+#[test]
+#[ignore = "needs a graphics card"]
+fn text_is_readable_on_a_white_picture() {
+    let names = ["Aa", "Bb", "Cc", "Dd", "Ee", "Ff"];
+    let (dir, mut harness) = unlocked(&names);
+    click(&mut harness, "Edit");
+    pick_picture(&mut harness, &picture(&dir, [255; 3]));
+    click(&mut harness, "Save changes");
+    harness.run_steps(20);
+    let window = harness.render().unwrap();
+
+    let mut tile = harness.get_by_label("Select Ff").rect();
+    tile.min.y = tile.max.y - 18.0;
+    for (label, area, color) in [
+        ("app name", tile, theme::MUTED),
+        ("Remove", harness.get_by_label("Remove").rect(), TEXT),
+        (
+            "Change password",
+            harness.get_by_label("Change password").rect(),
+            TEXT,
+        ),
+        (
+            "playtime",
+            harness.get_by_label("No playtime yet").rect(),
+            TEXT.gamma_multiply(0.85),
+        ),
+    ] {
+        // The text is light, so the darkest pixel belongs to the background.
+        let area = area.shrink(4.0);
+        let pixels = (area.top() as u32..area.bottom() as u32)
+            .flat_map(|y| (area.left() as u32..area.right() as u32).map(move |x| (x, y)));
+        let background = pixels
+            .map(|(x, y)| {
+                let [red, green, blue, _] = window.get_pixel(x, y).0;
+                luminance(Color32::from_rgb(red, green, blue))
+            })
+            .fold(1.0, f32::min);
+        let contrast = (luminance(color) + 0.05) / (background + 0.05);
+        assert!(contrast >= 4.5, "{label}: {contrast}");
+    }
+}
+
+/// Draws the window to `target/preview.png`, for looking at the design.
+#[test]
+#[ignore = "writes a preview image; needs Wine's bundled programs"]
+fn preview() {
+    let (_dir, mut harness) = unlocked(&["Homemade", "A game with a really long name in it"]);
+    let programs = ["regedit", "wordpad", "winemine", "notepad", "iexplore"];
+    let paths = programs.map(|p| format!("/opt/wine-stable/lib/wine/x86_64-windows/{p}.exe"));
+    add(&mut harness, &paths.each_ref().map(String::as_str));
+    let output = concat!(env!("CARGO_MANIFEST_DIR"), "/target/preview.png");
+    harness.render().unwrap().save(output).unwrap();
+}
