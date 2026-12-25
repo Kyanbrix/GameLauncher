@@ -4,6 +4,7 @@ mod artwork_field;
 mod dialogs;
 mod key_form;
 mod lookup;
+mod page;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -19,16 +20,16 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, Event, FontId, Frame, Id, Image, Key, Label,
-    Layout, Margin, Panel, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2,
-    text::LayoutJob, vec2,
+    self, Align, Button, CentralPanel, Color32, Event, Frame, Id, Image, Key, Layout, Margin,
+    Panel, Popup, Rect, RichText, ScrollArea, Ui, UiBuilder, vec2,
 };
 
 use self::{
     artwork_field::ArtworkChange,
     dialogs::Dialog,
     key_form::KeyForm,
-    widgets::{RunState, STAGE_BUTTON_HEIGHT, TILE_CELL, empty_state, play_button, tile},
+    page::{Page, PageAction},
+    widgets::{MIN_TILE_WIDTH, RunState, back_button, empty_state, tile},
 };
 use crate::{
     art::{Art, cover_uv},
@@ -41,7 +42,7 @@ use crate::{
     password_form::{Outcome, PasswordForm},
     playtime,
     running::{self, HEARTBEAT, Observation, Programs},
-    theme::{self, BUTTON_HEIGHT, CARD, INK, PROBLEM, TEXT, title_font},
+    theme::{self, BUTTON_HEIGHT, CARD, INK, PROBLEM, TEXT},
     updates,
 };
 
@@ -54,8 +55,6 @@ const LONGEST_GAP: u64 = HEARTBEAT.as_secs() * 5 / 2;
 const RECENT_GAMES: usize = 12;
 
 const MARGIN: f32 = 36.0;
-/// Play, Edit and Remove.
-const STAGE_BUTTONS_WIDTH: f32 = 368.0;
 const TILE_GAP: f32 = 20.0;
 /// Room around the tiles for the outline of the selected one.
 const SHELF_PADDING: f32 = 8.0;
@@ -76,8 +75,10 @@ pub struct App {
     art: HashMap<PathBuf, Art>,
     /// The scene for when there are no games.
     empty_art: Art,
-    /// The game on stage. The first one is, if this is not in the library.
+    /// The first game is selected, if this one is not on the shelf.
     selected: Option<PathBuf>,
+    /// Without one, the library is shown.
+    page: Option<Page>,
     /// Set when the selection moved to a tile that may be out of view.
     scroll_to_selected: bool,
     /// How many tiles fit next to each other.
@@ -178,6 +179,7 @@ impl App {
             art,
             empty_art: Art::new(ctx, Path::new(""), None, None, None),
             selected: None,
+            page: None,
             scroll_to_selected: false,
             columns: 1,
             status: None,
@@ -307,13 +309,14 @@ impl App {
             self.running.insert(new.clone());
         }
         let selected = self.selected.as_mut();
+        let page = self.page.as_mut().map(|page| &mut page.exe);
         let starting = self.starting.as_mut().map(|(game, _)| &mut game.exe);
         let edited = match &mut self.dialog {
             Some(Dialog::EditGame { exe, .. }) => Some(exe),
             Some(Dialog::RemoveGame(game)) => Some(&mut game.exe),
             _ => None,
         };
-        for path in [selected, starting, edited].into_iter().flatten() {
+        for path in [selected, page, starting, edited].into_iter().flatten() {
             if path == exe {
                 path.clone_from(&new);
             }
@@ -458,6 +461,7 @@ impl App {
     }
 
     fn add_games(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.page = None;
         if self.view == View::Recent {
             // New apps would not show up there.
             self.view = View::All;
@@ -571,9 +575,13 @@ impl App {
         games.any(|game| game.last_played.is_some())
     }
 
-    /// The space stays reserved outside Admin, so that the stage does not jump.
-    fn header(&mut self, ui: &mut Ui) {
+    /// The space stays reserved outside Admin, so that nothing jumps.
+    ///
+    /// Returns whether to go back to the library.
+    fn header(&mut self, ui: &mut Ui) -> bool {
         let size = vec2(ui.available_width(), BUTTON_HEIGHT);
+        let has_page = self.page.is_some() && !matches!(self.tab, Tab::LockedAdmin(_));
+        let area = Rect::from_min_size(ui.cursor().min, size);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_size(size);
             if !matches!(self.tab, Tab::Admin) {
@@ -595,6 +603,7 @@ impl App {
                 self.dialog = Some(Dialog::IgdbKey(KeyForm::new(key)));
             }
         });
+        has_page && back_button(ui, area.left_center()).clicked()
     }
 
     fn password_page(&mut self, ui: &mut Ui) {
@@ -624,7 +633,8 @@ impl App {
 
     /// The art that sets the mood of the whole window.
     fn scene(&self) -> &Art {
-        self.selected_game()
+        self.page_game()
+            .or(self.selected_game())
             .and_then(|game| self.art.get(&game.exe))
             .unwrap_or(&self.empty_art)
     }
@@ -648,94 +658,12 @@ impl App {
             }
         }
 
-        // Darker behind the name and the tiles, so that both stay readable.
-        let clear = Color32::TRANSPARENT;
-        let mut left = rect;
-        left.set_width(rect.width() * 0.75);
-        theme::gradient(painter, left, INK.gamma_multiply(0.75), clear, true);
-        let mut bottom = rect;
-        bottom.min.y += rect.height() * 0.25;
-        let floor = INK.gamma_multiply(0.92);
-        if self.scene().has_picture {
-            // A picture has details everywhere, so the shelf needs more cover.
-            let mut shelf = bottom;
-            bottom.max.y = rect.top() + rect.height() * 0.8;
-            shelf.min.y = bottom.max.y;
-            painter.rect_filled(shelf, 0, floor);
-        }
-        theme::gradient(painter, bottom, clear, floor, false);
-        let mut top = rect;
-        top.set_height(110.0);
-        theme::gradient(painter, top, INK.gamma_multiply(0.6), clear, false);
+        // Darker, so that everything in front stays readable. A picture has details
+        // everywhere, so it needs more of that than a blur.
+        let cover = if self.scene().has_picture { 0.92 } else { 0.6 };
+        painter.rect_filled(rect, 0, INK.gamma_multiply(cover));
         if matches!(self.tab, Tab::LockedAdmin(_)) {
             painter.rect_filled(rect, 0, INK.gamma_multiply(0.6));
-        }
-    }
-
-    fn stage(&mut self, ui: &mut Ui) {
-        let Some(game) = self.selected_game().cloned() else {
-            return;
-        };
-        let window_height = ui.ctx().content_rect().height();
-        let height = (window_height * 0.44).clamp(190.0, 400.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let art = self.scene();
-        let accent = art.accent;
-        let state = self.state_of(&game);
-
-        let space = icon_space(rect.size());
-        if let (Some(icon), false) = (&art.icon, art.has_picture) {
-            // Enlarging a small icon a lot only shows its pixels.
-            let size = space.min(icon.resolution * 1.5).min(240.0);
-            let center = pos2(rect.right() - space / 2.0, rect.center().y);
-            let area = Rect::from_center_size(center, Vec2::splat(size));
-            Image::new(&icon.large).paint_at(ui, area);
-        }
-
-        let title_size = (height * 0.2).clamp(42.0, 72.0);
-        let mut job = LayoutJob::simple(
-            game.name.clone(),
-            title_font(title_size),
-            TEXT,
-            rect.width() - space - 24.0,
-        );
-        job.wrap.max_rows = 2;
-        let title = ui.painter().layout_job(job);
-
-        let is_running = state == RunState::Running;
-        let playtime = playtime::describe(&game, is_running, playtime::now());
-        let color = TEXT.gamma_multiply(0.85);
-        let playtime = ui
-            .painter()
-            .layout_no_wrap(playtime, FontId::proportional(16.0), color);
-
-        let text_height = title.size().y + 2.0 + playtime.size().y + 16.0 + STAGE_BUTTON_HEIGHT;
-        let mut text = rect;
-        text.min.y = rect.bottom() - 28.0 - text_height;
-        let layout = Layout::top_down(Align::Min);
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(text).layout(layout));
-        ui.spacing_mut().item_spacing = vec2(10.0, 2.0);
-        ui.add(Label::new(title).selectable(false));
-        ui.add(Label::new(playtime).selectable(false));
-        ui.add_space(14.0);
-
-        let mut action = None;
-        ui.horizontal(|ui| {
-            if play_button(ui, &game.name, accent, state).clicked() {
-                action = Some(Action::Play);
-            }
-            if matches!(self.tab, Tab::Admin) {
-                let size = vec2(96.0, STAGE_BUTTON_HEIGHT);
-                if ui.add(Button::new("Edit").min_size(size)).clicked() {
-                    action = Some(Action::Edit);
-                }
-                if ui.add(Button::new("Remove").min_size(size)).clicked() {
-                    action = Some(Action::Remove);
-                }
-            }
-        });
-        if let Some(action) = action {
-            self.perform(action, &game);
         }
     }
 
@@ -745,8 +673,10 @@ impl App {
             .expand2(vec2(SHELF_PADDING, 0.0));
         let mut ui = ui.new_child(UiBuilder::new().max_rect(area));
         let width = area.width() - 2.0 * SHELF_PADDING;
-        let columns = ((width + TILE_GAP) / (TILE_CELL.x + TILE_GAP)).floor();
-        self.columns = (columns as usize).max(1);
+        let columns = (width + TILE_GAP) / (MIN_TILE_WIDTH + TILE_GAP);
+        let columns = columns.floor().max(1.0);
+        let tile_width = (width + TILE_GAP) / columns - TILE_GAP;
+        self.columns = columns as usize;
 
         let selected = self.selected_game().map(|game| game.exe.clone());
         let scroll_to_selected = std::mem::take(&mut self.scroll_to_selected);
@@ -762,8 +692,14 @@ impl App {
                             for game in row {
                                 let is_selected = selected.as_ref() == Some(&game.exe);
                                 let art = self.art.get(&game.exe).unwrap_or(&self.empty_art);
-                                let response =
-                                    tile(ui, game, art, is_selected, self.state_of(game));
+                                let response = tile(
+                                    ui,
+                                    game,
+                                    art,
+                                    is_selected,
+                                    self.state_of(game),
+                                    tile_width,
+                                );
                                 if is_selected && scroll_to_selected {
                                     let with_outline = response.rect.expand(SHELF_PADDING);
                                     ui.scroll_to_rect(with_outline, None);
@@ -779,19 +715,35 @@ impl App {
                 });
             });
         if let Some(exe) = clicked {
-            self.select(exe);
+            self.select(exe.clone());
+            self.open_page(exe);
         }
+        // Usually, the second click already lands on the page.
         if let Some(game) = played {
+            self.select(game.exe.clone());
+            self.open_page(game.exe.clone());
             self.perform(Action::Play, &game);
         }
     }
 
-    /// Arrow keys choose a game and Enter plays it.
+    /// Arrow keys choose a game, Enter plays it and Escape closes its page.
     fn handle_keys(&mut self, ui: &Ui) {
         let is_locked = matches!(self.tab, Tab::LockedAdmin(_));
+        let is_covered = self.dialog.is_some() || Popup::is_any_open(ui.ctx());
+        let is_escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+        if self.page.is_some() && !is_locked && !is_covered && is_escape_pressed {
+            self.close_page();
+            return;
+        }
         // A focused button or text field handles its own keys.
         let has_focus = ui.memory(|memory| memory.focused().is_some());
         if is_locked || self.dialog.is_some() || has_focus {
+            return;
+        }
+        if let Some(game) = self.page_game().cloned() {
+            if is_enter_pressed(ui) {
+                self.perform(Action::Play, &game);
+            }
             return;
         }
         let Some(game) = self.selected_game().cloned() else {
@@ -801,14 +753,11 @@ impl App {
         let old = games.iter().position(|g| g.exe == game.exe).unwrap_or(0);
         let last = games.len() - 1;
         let mut new = old;
-        let mut play = false;
+        let play = is_enter_pressed(ui);
         ui.input(|input| {
             for event in &input.events {
                 let Event::Key {
-                    key,
-                    pressed: true,
-                    repeat,
-                    ..
+                    key, pressed: true, ..
                 } = event
                 else {
                     continue;
@@ -818,8 +767,6 @@ impl App {
                     Key::ArrowRight => new = (new + 1).min(last),
                     Key::ArrowUp if new >= self.columns => new -= self.columns,
                     Key::ArrowDown => new = (new + self.columns).min(last),
-                    // Holding Enter must not start the game again and again.
-                    Key::Enter if !repeat => play = true,
                     _ => {}
                 }
             }
@@ -834,11 +781,20 @@ impl App {
     }
 }
 
-/// The width of the icon on stage. It leaves room for the buttons next to it.
-fn icon_space(stage: Vec2) -> f32 {
-    (stage.y - 40.0)
-        .min(stage.x * 0.36)
-        .min(stage.x - STAGE_BUTTONS_WIDTH - 24.0)
+/// Holding Enter must not start a game again and again.
+fn is_enter_pressed(ui: &Ui) -> bool {
+    let is_press = |event: &Event| {
+        matches!(
+            event,
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat: false,
+                ..
+            }
+        )
+    };
+    ui.input(|input| input.events.iter().any(is_press))
 }
 
 impl eframe::App for App {
@@ -884,11 +840,18 @@ impl eframe::App for App {
             bottom: 0,
         });
         CentralPanel::default().frame(frame).show(ui, |ui| {
-            self.header(ui);
+            let goes_back = self.header(ui);
+            let page_game = self.page_game().cloned();
             match self.tab {
                 Tab::LockedAdmin(_) => self.password_page(ui),
+                _ if page_game.is_some() => {
+                    ui.add_space(16.0);
+                    let action = page_game.and_then(|game| self.show_page(ui, &game));
+                    let back = goes_back.then_some(PageAction::Back);
+                    self.handle_page_action(ui, back.or(action));
+                }
                 _ if self.selected_game().is_some() => {
-                    self.stage(ui);
+                    ui.add_space(8.0);
                     self.shelf(ui);
                 }
                 Tab::Games => empty_state(

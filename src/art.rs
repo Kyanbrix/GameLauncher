@@ -19,7 +19,7 @@ use image::{
 /// The backdrop is only a blur, so a small image stretched large is enough.
 const BACKDROP_SIZE: [u32; 2] = [192, 120];
 /// Twice the size of a tile, for sharp screens.
-const COVER_SIZE: [u32; 2] = [280, 392];
+const COVER_SIZE: [u32; 2] = [320, 448];
 /// Where to cut a picture that has another shape: in the middle, but rather below
 /// than above, because faces and titles tend to be in the upper half.
 const CROP: Vec2 = vec2(0.5, 0.35);
@@ -38,7 +38,6 @@ pub struct Art {
 }
 
 pub struct IconArt {
-    pub large: TextureHandle,
     /// Shrunk with care: the graphics card alone would make a rough job of it.
     pub small: TextureHandle,
     /// The width of the original, in pixels.
@@ -73,7 +72,6 @@ impl Art {
         };
         Self {
             icon: icon.map(|icon| IconArt {
-                large: load("icon", icon),
                 small: load("small icon", &shrink(icon, 128)),
                 resolution: icon.width().max(icon.height()) as f32,
             }),

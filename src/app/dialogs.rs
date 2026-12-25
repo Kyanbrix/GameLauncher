@@ -113,6 +113,7 @@ impl App {
                     let info = info.and_then(|game| game.lookup.info()).cloned();
                     self.library.remove(&game.exe);
                     self.art.remove(&game.exe);
+                    self.page = None;
                     self.leave_hidden_view();
                     self.report(format!("Removed {}.", game.name));
                     if self.save() {
