@@ -28,8 +28,8 @@ pub fn newest(exe: &Path) -> Option<PathBuf> {
         let (scheme, number) = parse(folder.file_name().to_str()?)?;
         let candidate = folder.path().join(location.exe);
         let is_other_app = scheme != location.scheme || !candidate.is_file();
-        // The time of the last change is no help: old versions can still change.
-        let details = folder.metadata().ok()?;
+        // Its folder is no help: files can still be added to old versions.
+        let details = candidate.metadata().ok()?;
         let installed = details.created().or(details.modified());
         let installed = installed.unwrap_or(SystemTime::UNIX_EPOCH);
         // If in doubt, everything stays as it is.

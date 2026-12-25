@@ -1,0 +1,48 @@
+name: Windows installer
+
+on:
+  # Pushing a tag like v0.1.0 also publishes a release.
+  push:
+    tags: ["v*"]
+  # The "Run workflow" button only builds the installer.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Comes with Rust and Inno Setup.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
+          }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build the launcher
+        run: cargo build --release --locked
+
+      - name: Build the installer
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer.iss'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GameLauncherSetup
+          path: target/installer/GameLauncherSetup.exe
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME target/installer/GameLauncherSetup.exe --verify-tag --generate-notes

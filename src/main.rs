@@ -18,12 +18,15 @@ mod theme;
 mod updates;
 
 use directories::ProjectDirs;
-use eframe::{NativeOptions, egui::ViewportBuilder};
+use eframe::{NativeOptions, egui::ViewportBuilder, icon_data::from_png_bytes};
+
+const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> eframe::Result {
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("game-launcher")
+            .with_icon(from_png_bytes(ICON).expect("the icon is a valid picture"))
             .with_inner_size([1200.0, 720.0])
             .with_min_inner_size(app::MIN_WINDOW_SIZE),
         ..Default::default()

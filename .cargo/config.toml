@@ -1,0 +1,4 @@
+# Without this, the launcher does not start on computers that lack Microsoft's
+# Visual C++ runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
