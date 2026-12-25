@@ -4,6 +4,7 @@ mod artwork_field;
 mod dialogs;
 mod key_form;
 mod lookup;
+mod match_field;
 mod page;
 mod sidebar;
 #[cfg(test)]

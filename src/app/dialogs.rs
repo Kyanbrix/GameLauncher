@@ -9,9 +9,14 @@ use eframe::egui::{
     vec2,
 };
 
-use super::{App, View, artwork_field::ArtworkField, key_form::KeyForm};
+use super::{
+    App, View,
+    artwork_field::ArtworkField,
+    key_form::KeyForm,
+    match_field::{MatchChange, MatchField},
+};
 use crate::{
-    art::Art,
+    igdb::Request,
     library::Game,
     password_form::{Outcome, PasswordForm},
     theme::{BUTTON_HEIGHT, INK, MUTED, PROBLEM, TEXT, title_font},
@@ -23,6 +28,7 @@ pub enum Dialog {
         name: NameField,
         section: Option<String>,
         artwork: ArtworkField,
+        game_match: MatchField,
     },
     RemoveGame(Game),
     EditSection {
@@ -55,6 +61,7 @@ impl Dialog {
             name: NameField::new(&game.name),
             section: game.section.clone(),
             artwork: ArtworkField::default(),
+            game_match: MatchField::new(&game.name),
         }
     }
 
@@ -86,18 +93,35 @@ impl App {
                 name,
                 section,
                 artwork,
+                game_match,
             } => {
                 let art = self.art.get(exe).unwrap_or(&self.empty_art);
                 let sections = self.library.sections();
-                let choice = edit_game(ctx, name, section, sections, artwork, art);
+                let game = self.library.games().iter().find(|g| g.exe == *exe);
+                let old_name = game.map(|game| game.name.clone()).unwrap_or_default();
+                let lookup = game.map(|game| game.lookup.clone()).unwrap_or_default();
+                let has_key = self.lookups.is_some();
+                let mut search = None;
+                let choice = edit_game(ctx, name, |ui| {
+                    artwork.show(ui, art);
+                    ui.add_space(8.0);
+                    search = game_match.show(ui, &lookup, has_key);
+                    ui.add_space(8.0);
+                    section_field(ui, section, sections);
+                });
+                if let Some(text) = search {
+                    self.request(Request::Search(text));
+                }
                 if choice == Some(Choice::Confirm) {
-                    let old_name = self.library.games().iter().find(|g| g.exe == *exe);
-                    let old_name = old_name.map(|game| game.name.clone());
                     self.library.rename(exe, &name.text);
                     self.library.move_to_section(exe, section.as_deref());
                     self.save_with_artwork(ctx, exe, &artwork.change);
-                    if old_name.as_deref() != Some(name.text.trim()) {
-                        self.look_up_exe(exe);
+                    let is_renamed = old_name != name.text.trim();
+                    match std::mem::take(&mut game_match.change) {
+                        MatchChange::Keep if is_renamed => self.look_up_exe(exe),
+                        MatchChange::Keep => {}
+                        MatchChange::Decline => self.decline_match(exe),
+                        MatchChange::Use(info) => self.set_info(exe, *info, !is_renamed),
                     }
                 }
                 choice.is_none()
@@ -184,10 +208,7 @@ impl App {
 fn edit_game(
     ctx: &egui::Context,
     name: &mut NameField,
-    section: &mut Option<String>,
-    sections: &[String],
-    artwork: &mut ArtworkField,
-    art: &Art,
+    other_fields: impl FnOnce(&mut Ui),
 ) -> Option<Choice> {
     let modal = modal(ctx, |ui| {
         title(ui, "Edit app");
@@ -197,34 +218,35 @@ fn edit_game(
         let fields = ScrollArea::vertical().max_height(height).show(ui, |ui| {
             let submitted = name.show(ui);
             ui.add_space(8.0);
-            artwork.show(ui, art);
-
-            ui.add_space(8.0);
-            ui.label("Section");
-            if sections.is_empty() {
-                let hint = "Use Add section on the left to create one.";
-                ui.label(RichText::new(hint).color(MUTED));
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    if section_choice(ui, "None", "No section", section.is_none()).clicked() {
-                        *section = None;
-                    }
-                    for name in sections {
-                        let chosen = section.as_ref() == Some(name);
-                        let label = format!("Section {name}");
-                        if section_choice(ui, name, &label, chosen).clicked() {
-                            *section = Some(name.clone());
-                        }
-                    }
-                });
-            }
+            other_fields(ui);
             submitted
         });
         let submitted = fields.inner;
         buttons(ui, "Save changes", TEXT, name.is_filled(), submitted)
     });
     choice(&modal)
+}
+
+fn section_field(ui: &mut Ui, section: &mut Option<String>, sections: &[String]) {
+    ui.label("Section");
+    if sections.is_empty() {
+        let hint = "Use Add section on the left to create one.";
+        ui.label(RichText::new(hint).color(MUTED));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        if choice_button(ui, "None", "No section", section.is_none()).clicked() {
+            *section = None;
+        }
+        for name in sections {
+            let chosen = section.as_ref() == Some(name);
+            let label = format!("Section {name}");
+            if choice_button(ui, name, &label, chosen).clicked() {
+                *section = Some(name.clone());
+            }
+        }
+    });
 }
 
 fn edit_section(
@@ -304,7 +326,7 @@ pub fn buttons(
     .inner
 }
 
-fn section_choice(ui: &mut Ui, text: &str, label: &str, chosen: bool) -> Response {
+pub fn choice_button(ui: &mut Ui, text: &str, label: &str, chosen: bool) -> Response {
     let mut button = Button::new(RichText::new(text).color(if chosen { INK } else { TEXT }));
     if chosen {
         button = button.fill(TEXT);

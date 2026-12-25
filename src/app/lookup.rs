@@ -2,7 +2,7 @@
 
 use std::{fs, io, path::Path, time::Duration};
 
-use super::{App, Tab, load_art};
+use super::{App, Tab, dialogs::Dialog, load_art};
 use crate::{
     exe_info,
     igdb::{self, Key, Problem, Reply, Request, picture_file},
@@ -131,13 +131,15 @@ impl App {
                     }
                 }
             }
-            Reply::Candidates { .. } => {}
+            Reply::Candidates { text, games } => {
+                if let Some(Dialog::EditGame { game_match, .. }) = &mut self.dialog {
+                    game_match.receive(&text, games);
+                }
+            }
             Reply::Pictures { exe } => {
                 if let Some(game) = self.find_same_app(&exe) {
                     let exe = game.exe.clone();
-                    let art = load_art(&self.ctx, &self.artwork, &self.game_pictures, game);
-                    self.art.insert(exe, art);
-                    self.load_page();
+                    self.reload_pictures(&exe);
                 }
             }
             Reply::Failed(problem) => {
@@ -157,18 +159,37 @@ impl App {
         let Some(game) = self.library.games().iter().find(|g| g.exe == exe) else {
             return;
         };
-        let old = game.lookup.info().cloned();
-        let is_automatic = old.as_ref().is_some_and(|old| old.name == game.name)
-            || exe_info::read(exe).name == game.name;
+        let old = game.lookup.info();
+        let is_automatic =
+            old.is_some_and(|old| old.name == game.name) || exe_info::read(exe).name == game.name;
         if may_rename && is_automatic {
             self.library.rename(exe, &info.name);
         }
         self.request_pictures(exe, &info);
-        self.library.set_lookup(exe, Lookup::Found(Box::new(info)));
+        self.replace_lookup(exe, Lookup::Found(Box::new(info)));
+    }
+
+    /// Remembers that the user does not want information for this app.
+    pub(super) fn decline_match(&mut self, exe: &Path) {
+        self.replace_lookup(exe, Lookup::Declined);
+    }
+
+    fn replace_lookup(&mut self, exe: &Path, lookup: Lookup) {
+        let old = self.library.games().iter().find(|g| g.exe == exe);
+        let old = old.and_then(|game| game.lookup.info()).cloned();
+        self.library.set_lookup(exe, lookup);
         if self.save()
             && let Some(old) = old
         {
             self.delete_unused_pictures(&old);
+        }
+        self.reload_pictures(exe);
+    }
+
+    fn reload_pictures(&mut self, exe: &Path) {
+        if let Some(game) = self.library.games().iter().find(|g| g.exe == exe) {
+            let art = load_art(&self.ctx, &self.artwork, &self.game_pictures, game);
+            self.art.insert(exe.to_owned(), art);
         }
         self.load_page();
     }

@@ -176,9 +176,8 @@ impl App {
     /// Brings the open page up to date with what is known about its app.
     pub(super) fn load_page(&mut self) {
         let info = self.page_game().and_then(|game| game.lookup.info());
-        if let Some(info) = info.cloned()
-            && let Some(page) = &mut self.page
-        {
+        let info = info.cloned().unwrap_or_default();
+        if let Some(page) = &mut self.page {
             page.load(&self.ctx, &info, &self.game_pictures);
         }
     }

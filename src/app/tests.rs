@@ -1011,8 +1011,13 @@ fn the_edit_dialog_fits_in_the_smallest_window() {
     unlock(&dir, &mut harness);
     harness.set_size(Vec2::from(MIN_WINDOW_SIZE));
     harness.run();
+    let requests = listen(&mut harness);
     click_on_page(&mut harness, "Edit");
     let window = harness.ctx.content_rect();
+    let games = (0..20).map(|n| doom(n, 1990 + n as i64)).collect();
+    harness.get_by_label("Search").scroll_to_me();
+    harness.run();
+    search(&mut harness, &requests, games);
     for label in ["Edit app", "Save changes", "Cancel"] {
         let rect = harness.get_by_label(label).rect();
         assert!(window.shrink(16.0).contains_rect(rect), "{label}: {rect}");
@@ -1652,6 +1657,135 @@ fn a_long_page_works_in_the_smallest_window() {
             "{rect}"
         );
     }
+}
+
+fn doom(id: u64, year: i64) -> GameInfo {
+    GameInfo {
+        id,
+        name: "DOOM".into(),
+        released: Some((year - 1970) * 31_557_600 + 86_400),
+        gallery: vec![format!("sc{id}")],
+        ..GameInfo::default()
+    }
+}
+
+/// The open Edit dialog of an app that was matched with the wrong Doom.
+fn with_wrong_match() -> (TempDir, Harness<'static, App>, Receiver<Request>) {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(doom(1, 1993)));
+    downloaded(&mut harness, exe("Doom"), "sc1", [40, 80, 120]);
+    let requests = listen(&mut harness);
+    click_on_page(&mut harness, "Edit");
+    (dir, harness, requests)
+}
+
+fn search(harness: &mut Harness<'_, App>, requests: &Receiver<Request>, games: Vec<GameInfo>) {
+    click(harness, "Search");
+    let Ok(Request::Search(text)) = requests.try_recv() else {
+        panic!("nothing was searched for");
+    };
+    let games = Ok(games);
+    reply(harness, Reply::Candidates { text, games });
+}
+
+#[test]
+fn another_game_can_be_picked() {
+    let (dir, mut harness, requests) = with_wrong_match();
+    harness.get_by_label("DOOM (1993)");
+    search(&mut harness, &requests, vec![doom(1, 1993), doom(2, 2016)]);
+    click(&mut harness, "DOOM (2016)");
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_game(&dir, "DOOM").lookup.info(), Some(&doom(2, 2016)));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::Pictures { info, .. }) if info.id == 2
+    ));
+    assert!(!harness.state().game_pictures.contains("sc1.jpg"));
+}
+
+#[test]
+fn no_match_can_be_chosen_and_stays() {
+    let (dir, mut harness, requests) = with_wrong_match();
+    click(&mut harness, "No match");
+    click(&mut harness, "Save changes");
+    assert!(!is_shown(&harness, "Details"));
+    assert!(!harness.state().game_pictures.contains("sc1.jpg"));
+    click(&mut harness, "Edit");
+    fill_in(&mut harness, &["Doom again"]);
+    harness.state().request_missing();
+    assert!(requests.try_recv().is_err());
+    drop(harness);
+    let harness = open(&dir);
+    assert_eq!(
+        harness.state().selected_game().unwrap().lookup,
+        Lookup::Declined
+    );
+}
+
+#[test]
+fn a_name_edited_in_the_same_dialog_wins() {
+    let (dir, mut harness, requests) = with_wrong_match();
+    harness.event(egui::Event::Text("My Doom".into()));
+    harness.run();
+    search(&mut harness, &requests, vec![doom(2, 2016)]);
+    click(&mut harness, "DOOM (2016)");
+    click(&mut harness, "Save changes");
+    assert_eq!(saved_game(&dir, "My Doom").lookup.info().unwrap().id, 2);
+}
+
+#[test]
+fn enter_in_the_search_does_not_save() {
+    let (dir, mut harness, requests) = with_wrong_match();
+    harness.get_by_label("Search IGDB").focus();
+    harness.run();
+    fill_in(&mut harness, &[" Eternal"]);
+    harness.get_by_label("Save changes");
+    let request = requests.try_recv();
+    assert!(
+        matches!(&request, Ok(Request::Search(text)) if text.contains("Eternal")),
+        "{request:?}"
+    );
+    assert_eq!(saved_names(&dir), ["DOOM"]);
+}
+
+#[test]
+fn late_search_results_are_ignored() {
+    let (_dir, mut harness, requests) = with_wrong_match();
+    search(&mut harness, &requests, vec![doom(2, 2016)]);
+    let text = "Another search".to_owned();
+    let games = Ok(vec![doom(3, 2020)]);
+    reply(&mut harness, Reply::Candidates { text, games });
+    harness.get_by_label("DOOM (2016)");
+    assert!(!is_shown(&harness, "DOOM (2020)"));
+}
+
+#[test]
+fn a_search_without_results_says_so() {
+    let (_dir, mut harness, requests) = with_wrong_match();
+    search(&mut harness, &requests, Vec::new());
+    harness.get_by_label("Nothing found. Try another name.");
+    click(&mut harness, "Search");
+    harness.get_by_label("Searching…");
+    let text = "DOOM".to_owned();
+    let games = Err(Problem::KeyRefused);
+    reply(&mut harness, Reply::Candidates { text, games });
+    harness.get_by_label("IGDB did not accept the key. Check it under IGDB key.");
+}
+
+#[test]
+fn searching_needs_a_key() {
+    let (_dir, mut harness) = unlocked(&["Doom"]);
+    click_on_page(&mut harness, "Edit");
+    harness.get_by_label("Enter an IGDB key first.");
+    assert!(!is_shown(&harness, "Search"));
+}
+
+#[test]
+fn cancelling_keeps_the_match() {
+    let (dir, mut harness, _requests) = with_wrong_match();
+    click(&mut harness, "No match");
+    click(&mut harness, "Cancel");
+    assert_eq!(saved_game(&dir, "DOOM").lookup.info(), Some(&doom(1, 1993)));
 }
 
 /// Even with the worst possible picture.
