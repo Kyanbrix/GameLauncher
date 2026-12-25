@@ -8,6 +8,7 @@ mod art;
 mod artwork;
 mod exe_info;
 mod files;
+mod igdb;
 mod info;
 mod launch;
 mod library;
