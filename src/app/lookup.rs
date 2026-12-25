@@ -137,6 +137,7 @@ impl App {
                     let exe = game.exe.clone();
                     let art = load_art(&self.ctx, &self.artwork, &self.game_pictures, game);
                     self.art.insert(exe, art);
+                    self.load_page();
                 }
             }
             Reply::Failed(problem) => {
@@ -169,6 +170,7 @@ impl App {
         {
             self.delete_unused_pictures(&old);
         }
+        self.load_page();
     }
 
     /// Two apps can belong to the same game, for example two versions of it.

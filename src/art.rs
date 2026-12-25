@@ -108,7 +108,7 @@ fn cover(picture: &RgbaImage) -> RgbaImage {
     shrink(&part.to_image(), tile_height)
 }
 
-fn shrink(image: &RgbaImage, limit: u32) -> RgbaImage {
+pub fn shrink(image: &RgbaImage, limit: u32) -> RgbaImage {
     let longest = image.width().max(image.height());
     if longest <= limit {
         return image.clone();

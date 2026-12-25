@@ -744,6 +744,14 @@ impl App {
             if is_enter_pressed(ui) {
                 self.perform(Action::Play, &game);
             }
+            let is_pressed = |key| ui.input(|input| input.key_pressed(key));
+            if let Some(page) = &mut self.page {
+                if is_pressed(Key::ArrowLeft) {
+                    page.show(page.shown.saturating_sub(1));
+                } else if is_pressed(Key::ArrowRight) {
+                    page.show(page.shown + 1);
+                }
+            }
             return;
         }
         let Some(game) = self.selected_game().cloned() else {
@@ -803,6 +811,7 @@ impl eframe::App for App {
         self.receive_picked_games(ctx);
         self.receive_observations();
         self.receive_replies();
+        self.receive_page_pictures();
         self.expire_starting(ctx);
     }
 
@@ -840,6 +849,9 @@ impl eframe::App for App {
             bottom: 0,
         });
         CentralPanel::default().frame(frame).show(ui, |ui| {
+            if !matches!(self.tab, Tab::LockedAdmin(_)) {
+                self.paint_banner(ui, ui.max_rect().expand2(vec2(MARGIN, 24.0)));
+            }
             let goes_back = self.header(ui);
             let page_game = self.page_game().cloned();
             match self.tab {

@@ -9,7 +9,7 @@ use crate::{
     art::luminance,
     artwork,
     igdb::{Key, Problem, Reply, Request, picture_file},
-    info::{GameInfo, Lookup},
+    info::{GameInfo, Link, Lookup},
     password::AdminPassword,
     playtime, running,
 };
@@ -1439,6 +1439,221 @@ fn half_a_key_cannot_be_saved() {
     assert!(!dir.path().join("igdb-key.json").exists());
 }
 
+fn full_info(pictures: usize) -> GameInfo {
+    let list = |values: &[&str]| values.iter().map(|value| (*value).into()).collect();
+    GameInfo {
+        id: 11,
+        name: "Roblox".into(),
+        summary: "Create your own games.".into(),
+        genres: list(&["Adventure", "Simulator"]),
+        publishers: list(&["Seller"]),
+        developers: list(&["Maker"]),
+        released: Some(1_157_068_800),
+        platforms: list(&["PC", "Xbox One"]),
+        links: vec![Link {
+            name: "Official Website".into(),
+            url: "https://example.com".into(),
+        }],
+        url: "https://www.igdb.com/games/roblox".into(),
+        cover: Some("co1".into()),
+        banner: Some("ar1".into()),
+        gallery: (1..=pictures).map(|n| format!("sc{n}")).collect(),
+    }
+}
+
+/// The page of an app that IGDB knows everything about.
+fn with_information(info: GameInfo) -> (TempDir, Harness<'static, App>) {
+    let (dir, mut harness) = launcher(&["Roblox"]);
+    for (number, id) in info.pictures().into_iter().enumerate() {
+        let color = [20 * number as u8, 80, 120];
+        downloaded(&mut harness, exe("Roblox"), id, color);
+    }
+    found(&mut harness, exe("Roblox"), "Roblox", Some(info));
+    open_page(&mut harness, "Roblox");
+    load_pictures(&mut harness);
+    (dir, harness)
+}
+
+/// Waits for the thread that reads the pictures of the page.
+fn load_pictures(harness: &mut Harness<'_, App>) {
+    let start = std::time::Instant::now();
+    while harness.state().page.as_ref().unwrap().is_loading() {
+        assert!(start.elapsed().as_secs() < 10, "the pictures did not load");
+        thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    harness.run();
+}
+
+#[test]
+fn a_page_shows_the_information() {
+    let (_dir, harness) = with_information(full_info(2));
+    for text in [
+        "Create your own games.",
+        "Details",
+        "Genres",
+        "Publisher",
+        "Seller",
+        "Developer",
+        "Maker",
+        "Release Date",
+        "September 1, 2006",
+        "Platforms",
+        "PC, Xbox One",
+        "Links",
+        "Official Website",
+        "Game metadata by",
+        "IGDB",
+    ] {
+        assert!(is_shown(&harness, text), "{text}");
+    }
+    // Under the name, and in the details.
+    let genres = harness.query_all_by_label("Adventure, Simulator");
+    assert_eq!(genres.count(), 2);
+}
+
+#[test]
+fn missing_information_leaves_no_empty_rows() {
+    let info = GameInfo {
+        id: 1,
+        name: "Roblox".into(),
+        ..GameInfo::default()
+    };
+    let (_dir, harness) = with_information(info);
+    harness.get_by_label("IGDB");
+    for row in [
+        "Genres",
+        "Publisher",
+        "Developer",
+        "Release Date",
+        "Platforms",
+        "Links",
+    ] {
+        assert!(!is_shown(&harness, row), "{row}");
+    }
+    assert!(harness.query_by_label_contains("Picture").is_none());
+}
+
+#[test]
+fn an_app_without_a_match_shows_only_play() {
+    let (_dir, mut harness) = launcher(&["Notes"]);
+    found(&mut harness, exe("Notes"), "Notes", None);
+    let _requests = listen(&mut harness);
+    open_page(&mut harness, "Notes");
+    harness.get_by_label("Play Notes");
+    assert!(!is_shown(&harness, "Details"));
+    assert!(!is_shown(&harness, "Looking for information…"));
+}
+
+#[test]
+fn a_page_says_when_information_is_on_its_way() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    open_page(&mut harness, "Doom");
+    assert!(!is_shown(&harness, "Looking for information…"));
+    let _requests = listen(&mut harness);
+    harness.run();
+    harness.get_by_label("Looking for information…");
+    found(&mut harness, exe("Doom"), "Doom", Some(full_info(0)));
+    assert!(!is_shown(&harness, "Looking for information…"));
+    harness.get_by_label("Details");
+}
+
+fn shown_picture(harness: &Harness<'_, App>) -> usize {
+    harness.state().page.as_ref().unwrap().shown
+}
+
+#[test]
+fn screenshots_can_be_chosen_with_mouse_and_arrows() {
+    let (_dir, mut harness) = with_information(full_info(3));
+    assert_eq!(shown_picture(&harness), 0);
+    click(&mut harness, "Picture 3 of 3");
+    assert_eq!(shown_picture(&harness), 2);
+    for (key, shown) in [
+        (egui::Key::ArrowRight, 2), // Stops at the last one.
+        (egui::Key::ArrowLeft, 1),
+        (egui::Key::ArrowLeft, 0),
+        (egui::Key::ArrowLeft, 0),
+        (egui::Key::ArrowRight, 1),
+    ] {
+        harness.key_press(key);
+        harness.run();
+        assert_eq!(shown_picture(&harness), shown);
+    }
+}
+
+#[test]
+fn pictures_that_arrive_later_appear_on_the_open_page() {
+    let (_dir, mut harness) = launcher(&["Roblox"]);
+    open_page(&mut harness, "Roblox");
+    found(&mut harness, exe("Roblox"), "Roblox", Some(full_info(2)));
+    assert!(harness.query_by_label_contains("Picture").is_none());
+    downloaded(&mut harness, exe("Roblox"), "sc2", [40, 80, 120]);
+    load_pictures(&mut harness);
+    harness.get_by_label("Picture 1 of 1");
+    downloaded(&mut harness, exe("Roblox"), "sc1", [40, 80, 120]);
+    load_pictures(&mut harness);
+    harness.get_by_label("Picture 2 of 2");
+}
+
+#[test]
+fn a_damaged_picture_is_left_out() {
+    let (dir, mut harness) = with_information(full_info(2));
+    std::fs::write(dir.path().join("igdb/sc1.jpg"), "damaged").unwrap();
+    click(&mut harness, "Back to library");
+    open_page(&mut harness, "Roblox");
+    load_pictures(&mut harness);
+    harness.get_by_label("Picture 1 of 1");
+}
+
+#[test]
+fn play_is_on_the_right_of_the_screenshot() {
+    let (_dir, harness) = with_information(full_info(2));
+    let play = harness.get_by_label("Play Roblox").rect();
+    let picture = harness.get_by_label("Screenshot").rect();
+    let details = harness.get_by_label("Details").rect();
+    assert!(play.left() > picture.right(), "{play} {picture}");
+    assert!((play.top() - picture.top()).abs() < 1.0, "{play} {picture}");
+    assert!(details.top() > play.bottom(), "{details}");
+    let ratio = picture.width() / picture.height();
+    assert!((ratio - 16.0 / 9.0).abs() < 0.01, "{picture}");
+}
+
+#[test]
+fn a_long_page_works_in_the_smallest_window() {
+    let mut info = full_info(10);
+    info.summary = "A long story. ".repeat(150);
+    info.platforms = (0..25).map(|n| format!("Platform {n}")).collect();
+    info.publishers = vec!["Unpronounceable".repeat(8)];
+    let (dir, mut harness) = with_information(info);
+    set_password(&dir);
+    click(&mut harness, "Admin");
+    fill_in(&mut harness, &[PASSWORD]);
+    harness.set_size(Vec2::from(MIN_WINDOW_SIZE));
+    harness.run();
+    let page = [
+        "Back to library",
+        "Play Roblox",
+        "No playtime yet",
+        "Edit",
+        "Remove",
+    ];
+    assert_fits(&harness, &page);
+    let window = harness.ctx.content_rect();
+    let publisher = "Unpronounceable".repeat(8);
+    for text in [
+        "A long story.",
+        "Platform 24",
+        &publisher,
+        "Game metadata by",
+    ] {
+        let rect = harness.get_by_label_contains(text).rect();
+        assert!(
+            rect.left() >= 208.0 && rect.right() <= window.right(),
+            "{rect}"
+        );
+    }
+}
+
 /// Even with the worst possible picture.
 #[test]
 #[ignore = "needs a graphics card"]
@@ -1492,4 +1707,58 @@ fn preview() {
     add(&mut harness, &paths.each_ref().map(String::as_str));
     let output = concat!(env!("CARGO_MANIFEST_DIR"), "/target/preview.png");
     harness.render().unwrap().save(output).unwrap();
+}
+
+/// Draws a page to `target/preview-page.png` and, in the smallest window, to
+/// `target/preview-small-page.png`.
+#[test]
+#[ignore = "writes preview images; needs a graphics card"]
+fn preview_page() {
+    let mut info = full_info(9);
+    info.summary = "Roblox is a massively multiplayer online platform marketed toward creators \
+        and players of all ages. It allows users to create their own virtual games using a \
+        variety of objects, which they and others can enter and socialize in."
+        .into();
+    info.platforms = ["PC (Microsoft Windows)", "Xbox One", "Android", "iOS"]
+        .map(String::from)
+        .into();
+    let links = [
+        "Official Website",
+        "Facebook",
+        "Twitter",
+        "YouTube",
+        "Reddit",
+    ];
+    info.links = links
+        .map(|name| Link {
+            name: name.into(),
+            url: "https://example.com".into(),
+        })
+        .into();
+    let (dir, mut harness) = launcher(&["Roblox"]);
+    std::fs::create_dir(dir.path().join("igdb")).unwrap();
+    for (number, id) in info.pictures().into_iter().enumerate() {
+        let (width, height) = if number == 0 { (264, 374) } else { (640, 360) };
+        let picture = image::RgbImage::from_fn(width, height, |x, y| {
+            let wave = ((x + y * number as u32) / 20 % 2 * 70) as u8;
+            image::Rgb([wave + 90, (x * 200 / width) as u8, (y * 200 / height) as u8])
+        });
+        picture
+            .save(dir.path().join("igdb").join(picture_file(id)))
+            .unwrap();
+    }
+    found(&mut harness, exe("Roblox"), "Roblox", Some(info));
+    reply(&mut harness, Reply::Pictures { exe: exe("Roblox") });
+    unlock(&dir, &mut harness);
+    open_page(&mut harness, "Roblox");
+    load_pictures(&mut harness);
+    for (name, size) in [
+        ("preview-page", [1200.0, 720.0]),
+        ("preview-small-page", MIN_WINDOW_SIZE),
+    ] {
+        harness.set_size(Vec2::from(size));
+        harness.run_steps(20);
+        let output = format!("{}/target/{name}.png", env!("CARGO_MANIFEST_DIR"));
+        harness.render().unwrap().save(output).unwrap();
+    }
 }
