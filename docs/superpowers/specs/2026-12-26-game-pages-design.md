@@ -38,6 +38,7 @@ Left out: Reviews, the "Global Rank" badge (IGDB's game data has no such rank) a
 - **Pictures:** a picture chosen by hand is used before IGDB's cover, and that before the icon.
 - **Key:** stored as plain text in the data folder, readable only by the user's account. Anyone using that account can read it.
 - **No connection:** tried again every 5 minutes and at the next start. Only Admin shows a message about it.
+- **New covers:** found apps are looked up again at every start and once a day, because covers change with the seasons. The old cover stays until the new one has been downloaded.
 - **Keyboard:** Enter still plays the selected app. On a page, the left and right arrows change the screenshot.
 - **Second click of a double-click:** it lands on the page that just opened, so a second press at the same place within 0.5 seconds plays the app instead of pressing what is there.
 - **Small windows:** when the two columns do not fit, they are stacked with Play on top.

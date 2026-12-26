@@ -1,17 +1,20 @@
 //! Fills the library with information from IGDB.
 
-use std::{fs, io, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
 
 use super::{App, Tab, dialogs::Dialog, load_art};
 use crate::{
     exe_info,
-    igdb::{self, Key, Problem, Reply, Request, picture_file},
+    igdb::{self, Key, MAX_REFRESHED, Problem, Reply, Request, picture_file},
     info::{GameInfo, Lookup},
     library::Game,
+    playtime,
 };
 
 /// How long to wait after a lookup failed, in seconds.
 const RETRY_AFTER: f64 = 300.0;
+/// How long to wait before looking for changes again, in seconds.
+const REFRESH_AFTER: u64 = 24 * 60 * 60;
 
 impl App {
     /// Without this, nothing is ever sent over the internet.
@@ -25,6 +28,7 @@ impl App {
         // This also ends the previous thread.
         self.lookups = None;
         self.retry_at = None;
+        self.refresh_at = None;
         self.lookup_problem = None;
         if !self.goes_online {
             return;
@@ -33,6 +37,7 @@ impl App {
             let folder = self.game_pictures.path().to_owned();
             self.lookups = Some(igdb::start(&self.ctx, key, folder));
             self.request_missing();
+            self.request_refresh();
         }
     }
 
@@ -68,6 +73,17 @@ impl App {
                     self.request_pictures(&game.exe, info);
                 }
             }
+        }
+    }
+
+    /// Asks whether something changed: many games get a new cover with every season.
+    fn request_refresh(&mut self) {
+        self.refresh_at = Some(playtime::now() + REFRESH_AFTER);
+        let infos = self.library.games().iter().filter_map(|g| g.lookup.info());
+        let ids: BTreeSet<_> = infos.map(|info| info.id).collect();
+        let ids: Vec<_> = ids.into_iter().collect();
+        for ids in ids.chunks(MAX_REFRESHED) {
+            self.request(Request::Refresh(ids.to_vec()));
         }
     }
 
@@ -109,6 +125,17 @@ impl App {
             } else {
                 self.retry_at = None;
                 self.request_missing();
+                self.request_refresh();
+            }
+        }
+        if let Some(refresh_at) = self.refresh_at {
+            let left = refresh_at.saturating_sub(playtime::now());
+            if left == 0 {
+                self.request_refresh();
+            } else {
+                // This timer can stand still while the computer is asleep.
+                let left = Duration::from_secs(left.min(60 * 60));
+                self.ctx.request_repaint_after(left);
             }
         }
     }
@@ -141,6 +168,10 @@ impl App {
                     game_match.receive(&text, games);
                 }
             }
+            Reply::Refreshed(info) => {
+                self.lookup_problem = None;
+                self.refresh(&info);
+            }
             Reply::Pictures { exe } => {
                 if let Some(game) = self.find_same_app(&exe) {
                     let exe = game.exe.clone();
@@ -158,6 +189,26 @@ impl App {
                 }
             }
         }
+    }
+
+    fn refresh(&mut self, new: &GameInfo) {
+        let has_cover = new.cover.as_ref();
+        let has_cover = has_cover.is_some_and(|id| self.game_pictures.contains(&picture_file(id)));
+        let mut outdated = Vec::new();
+        for game in self.library.games() {
+            let Some(old) = game.lookup.info().filter(|old| old.id == new.id) else {
+                continue;
+            };
+            // Rather an old cover than none. It is tried again the next day.
+            if old != new && (has_cover || old.cover.is_none()) {
+                outdated.push((game.exe.clone(), old.name == game.name));
+            }
+        }
+        for (exe, has_igdb_name) in outdated {
+            self.set_info(&exe, new.clone(), has_igdb_name);
+        }
+        // The app may have been removed while they were downloaded.
+        self.delete_unused_pictures(new);
     }
 
     /// Only the admin can do something about it.

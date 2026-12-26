@@ -28,6 +28,8 @@ const FIELDS: &str = "name,alternative_names.name,summary,url,first_release_date
     total_rating_count,genres.name,cover.image_id,artworks.image_id,screenshots.image_id,\
     platforms.name,involved_companies.developer,involved_companies.publisher,\
     involved_companies.company.name,websites.url,websites.type.type";
+/// IGDB never sends more games at once.
+pub const MAX_REFRESHED: usize = 500;
 const GALLERY_SIZE: usize = 10;
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// IGDB answers at most four requests per second.
@@ -89,6 +91,8 @@ pub enum Request {
     },
     /// Lists everything that could be meant.
     Search(String),
+    /// Asks again about the games with these IDs, at most `MAX_REFRESHED`.
+    Refresh(Vec<u64>),
     /// Downloads the pictures that are not there yet.
     Pictures {
         exe: PathBuf,
@@ -108,6 +112,8 @@ pub enum Reply {
         text: String,
         games: Result<Vec<GameInfo>, Problem>,
     },
+    /// What IGDB says about a game now. Its pictures are already there.
+    Refreshed(Box<GameInfo>),
     /// Some of its pictures arrived.
     Pictures {
         exe: PathBuf,
@@ -152,7 +158,9 @@ pub fn start(
             });
             if failed {
                 // The others would fail as well, each after a long wait.
-                waiting.retain(|request| !matches!(request, Request::Find { .. }));
+                waiting.retain(|request| {
+                    !matches!(request, Request::Find { .. } | Request::Refresh(_))
+                });
             }
         }
     });
@@ -225,7 +233,7 @@ impl Client {
 
     fn answer(&mut self, request: Request, folder: &ArtworkFolder, reply: &mut dyn FnMut(Reply)) {
         match request {
-            Request::Find { exe, name } => reply(match self.games(&name) {
+            Request::Find { exe, name } => reply(match self.games(&search_query(&name)) {
                 Ok(games) => Reply::Found {
                     info: best_match(&name, games).map(Box::new),
                     exe,
@@ -234,10 +242,21 @@ impl Client {
                 Err(problem) => Reply::Failed(problem),
             }),
             Request::Search(text) => {
-                let games = self.games(&text);
+                let games = self.games(&search_query(&text));
                 let games = games.map(|games| games.into_iter().map(|game| game.info).collect());
                 reply(Reply::Candidates { text, games });
             }
+            Request::Refresh(ids) => match self.games(&refresh_query(&ids)) {
+                Ok(games) => {
+                    for Candidate { info, .. } in games {
+                        for id in info.pictures() {
+                            self.fetch_picture(id, info.cover.as_deref() == Some(id), folder);
+                        }
+                        reply(Reply::Refreshed(Box::new(info)));
+                    }
+                }
+                Err(problem) => reply(Reply::Failed(problem)),
+            },
             Request::Pictures { exe, info } => {
                 for id in info.pictures() {
                     let is_cover = info.cover.as_deref() == Some(id);
@@ -252,8 +271,7 @@ impl Client {
         }
     }
 
-    fn games(&mut self, name: &str) -> Result<Vec<Candidate>, Problem> {
-        let query = search_query(name);
+    fn games(&mut self, query: &str) -> Result<Vec<Candidate>, Problem> {
         let mut was_refused = false;
         let mut was_too_fast = false;
         loop {
@@ -272,7 +290,7 @@ impl Client {
                 .post(&self.servers.games)
                 .header("Client-ID", &self.key.client_id)
                 .header("Authorization", format!("Bearer {token}"));
-            let answer = request.send(&query);
+            let answer = request.send(query);
             self.last_request = Some(Instant::now());
             match read(answer)? {
                 (200, content) => {
@@ -444,6 +462,12 @@ fn search_query(text: &str) -> String {
     let is_special = |c: char| c.is_control() || c == '"' || c == '\\';
     let text = text.replace(is_special, " ");
     format!("search \"{text}\"; fields {FIELDS}; where version_parent = null; limit 20;")
+}
+
+fn refresh_query(ids: &[u64]) -> String {
+    let ids: Vec<_> = ids.iter().map(u64::to_string).collect();
+    let ids = ids.join(",");
+    format!("fields {FIELDS}; where id = ({ids}); limit {MAX_REFRESHED};")
 }
 
 fn parse_games(json: &[u8]) -> serde_json::Result<Vec<Candidate>> {
@@ -937,6 +961,35 @@ mod tests {
         let (servers, _) = server(vec![text(200, TOKEN), text(200, "<html>Sorry</html>")]);
         let (_dir, replies) = ask(servers, find_doom());
         assert!(matches!(&replies[..], [Reply::Failed(Problem::Confusing)]));
+    }
+
+    /// The launcher shows the old cover until then.
+    #[test]
+    fn refreshed_games_arrive_after_their_pictures() {
+        let dir = tempdir().unwrap();
+        let mut picture = io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8)
+            .write_to(&mut picture, image::ImageFormat::Png)
+            .unwrap();
+        let games = r#"[{"id": 1, "name": "Doom", "cover": {"image_id": "co2"}}]"#;
+        let answers = vec![
+            text(200, TOKEN),
+            text(200, games),
+            (200, picture.into_inner()),
+        ];
+        let (servers, requests) = server(answers);
+        let folder = ArtworkFolder::new(dir.path().join("igdb"));
+        let mut names = Vec::new();
+        Client::new(key(), servers).answer(Request::Refresh(vec![1, 7]), &folder, &mut |reply| {
+            let Reply::Refreshed(info) = reply else {
+                panic!("{reply:?}");
+            };
+            assert!(folder.contains("co2.jpg"));
+            names.push(info.name);
+        });
+        assert_eq!(names, ["Doom"]);
+        let query = requests.try_iter().nth(1).unwrap();
+        assert!(query.ends_with("; where id = (1,7); limit 500;"), "{query}");
     }
 
     #[test]

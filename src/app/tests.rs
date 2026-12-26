@@ -1435,6 +1435,99 @@ fn lookups_are_tried_again_later() {
     assert!(finds(&requests).is_empty());
 }
 
+/// Pretends that IGDB now has another cover for the game.
+fn with_new_cover() -> GameInfo {
+    GameInfo {
+        cover: Some("co2".into()),
+        summary: "The new season has begun.".into(),
+        ..info("DOOM")
+    }
+}
+
+fn is_there(harness: &Harness<'_, App>, id: &str) -> bool {
+    harness.state().game_pictures.contains(&picture_file(id))
+}
+
+#[test]
+fn a_new_cover_on_igdb_replaces_the_old_one() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("DOOM")));
+    downloaded(&mut harness, exe("Doom"), "co1", [200, 40, 40]);
+    let old_accent = harness.state().art[&exe("Doom")].accent;
+    downloaded(&mut harness, exe("Doom"), "co2", [40, 40, 200]);
+    reply(&mut harness, Reply::Refreshed(Box::new(with_new_cover())));
+    let saved = saved_game(&dir, "DOOM");
+    assert_eq!(saved.lookup.info(), Some(&with_new_cover()));
+    assert_ne!(harness.state().art[&exe("Doom")].accent, old_accent);
+    assert!(!is_there(&harness, "co1") && is_there(&harness, "co2"));
+}
+
+#[test]
+fn the_old_cover_stays_until_the_new_one_is_there() {
+    let (dir, mut harness) = launcher(&["Doom"]);
+    let old = info("DOOM");
+    found(&mut harness, exe("Doom"), "Doom", Some(old.clone()));
+    downloaded(&mut harness, exe("Doom"), "co1", [200, 40, 40]);
+    let without_cover = GameInfo {
+        cover: None,
+        ..with_new_cover()
+    };
+    for info in [with_new_cover(), without_cover] {
+        reply(&mut harness, Reply::Refreshed(Box::new(info)));
+        let saved = saved_game(&dir, "DOOM");
+        assert_eq!(saved.lookup.info(), Some(&old));
+        assert!(is_there(&harness, "co1"));
+    }
+}
+
+#[test]
+fn a_chosen_name_stays_when_information_is_refreshed() {
+    let (dir, mut harness) = unlocked(&["Doom"]);
+    found(&mut harness, exe("Doom"), "Doom", Some(info("DOOM")));
+    downloaded(&mut harness, exe("Doom"), "co2", [40, 40, 200]);
+    click_on_page(&mut harness, "Edit");
+    // This is also the name in the .exe.
+    fill_in(&mut harness, &["Doom"]);
+    reply(&mut harness, Reply::Refreshed(Box::new(with_new_cover())));
+    let saved = saved_game(&dir, "Doom");
+    assert_eq!(saved.lookup.info(), Some(&with_new_cover()));
+}
+
+#[test]
+fn pictures_for_a_game_that_is_gone_are_deleted() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    downloaded(&mut harness, exe("Doom"), "co2", [40, 40, 200]);
+    reply(&mut harness, Reply::Refreshed(Box::new(with_new_cover())));
+    assert!(!is_there(&harness, "co2"));
+}
+
+#[test]
+fn information_is_refreshed_every_day() {
+    let (_dir, mut harness) = launcher(&["Doom", "Doom Demo", "Quake", "Notes"]);
+    let mut quake = info("Quake");
+    quake.id = 2;
+    for (name, info) in [
+        ("Doom", info("DOOM")),
+        ("Doom Demo", info("DOOM")),
+        ("Quake", quake),
+    ] {
+        found(&mut harness, exe(name), name, Some(info));
+    }
+    let requests = listen(&mut harness);
+    harness.state_mut().refresh_at = Some(0);
+    harness.run_steps(5);
+    let refreshed: Vec<_> = requests
+        .try_iter()
+        .filter_map(|request| match request {
+            Request::Refresh(ids) => Some(ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refreshed, [[1, 2]]);
+    let next = harness.state().refresh_at.unwrap() - playtime::now();
+    assert!((86_000..=86_400).contains(&next), "{next}");
+}
+
 #[test]
 fn removing_an_app_spares_pictures_others_use() {
     let (_dir, mut harness) = unlocked(&["Doom", "Quake"]);

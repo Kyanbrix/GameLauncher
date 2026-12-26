@@ -73,6 +73,9 @@ pub struct App {
     lookups: Option<(Sender<Request>, Receiver<Reply>)>,
     /// When to try again after IGDB could not be reached.
     retry_at: Option<f64>,
+    /// When to look for changes on IGDB, in seconds since 1970. This also counts
+    /// the time the computer is asleep.
+    refresh_at: Option<u64>,
     /// Why there is no new information at the moment.
     lookup_problem: Option<Problem>,
     art: HashMap<PathBuf, Art>,
@@ -179,6 +182,7 @@ impl App {
             goes_online: false,
             lookups: None,
             retry_at: None,
+            refresh_at: None,
             lookup_problem: None,
             art,
             empty_art: Art::new(ctx, Path::new(""), None, None, None),
