@@ -10,14 +10,16 @@ use eframe::egui::{
 };
 
 use crate::{
-    art::Art,
+    art::{Art, cover_uv},
     library::Game,
     theme::{INK, MUTED, RUNNING, TEXT, title_font},
 };
 
-const TILE_SIZE: f32 = 116.0;
-pub const TILE_CELL: Vec2 = vec2(TILE_SIZE, TILE_SIZE + 28.0);
-pub const STAGE_BUTTON_HEIGHT: f32 = 50.0;
+/// Tiles are wider if that fills the row.
+pub const MIN_TILE_WIDTH: f32 = 140.0;
+/// The height of a cover, compared to its width.
+const COVER_RATIO: f32 = 1.4;
+pub const PLAY_BUTTON_HEIGHT: f32 = 50.0;
 /// Smooth enough for a small ring, at half the work of a full frame rate.
 const BEACON_FRAME: Duration = Duration::from_millis(33);
 
@@ -195,6 +197,32 @@ pub fn dots_button(ui: &mut Ui, row: Rect, label: &str) -> Response {
     button
 }
 
+/// Leads from a page back to the library.
+pub fn back_button(ui: &Ui, left_center: Pos2) -> Response {
+    let text = LayoutJob::simple_singleline("Library".to_owned(), title_font(24.0), TEXT);
+    let text = ui.painter().layout_job(text);
+    let size = vec2(text.size().x + 40.0, 36.0);
+    // The highlight reaches beyond the edge, so that the arrow lines up with it.
+    let rect = Rect::from_min_size(left_center - vec2(8.0, size.y / 2.0), size);
+    let button = ui.interact(rect, ui.scope_id().with("back"), Sense::click());
+    let button = button.on_hover_cursor(CursorIcon::PointingHand);
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Back to library"));
+    let hover = ui.ctx().animate_bool(button.id, button.hovered());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, Color32::from_white_alpha((hover * 24.0) as u8));
+    let tip = pos2(left_center.x + 2.0, left_center.y);
+    let stroke = Stroke::new(2.5, TEXT);
+    for end in [vec2(7.0, -7.0), vec2(7.0, 7.0)] {
+        painter.line_segment([tip, tip + end], stroke);
+    }
+    let position = pos2(tip.x + 18.0, left_center.y - text.size().y / 2.0);
+    painter.galley(position, text, TEXT);
+    if button.has_focus() {
+        painter.rect_stroke(rect, 8, Stroke::new(2.0, TEXT), StrokeKind::Inside);
+    }
+    button
+}
+
 pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.5 - 60.0).max(0.0));
@@ -212,7 +240,13 @@ pub enum RunState {
 }
 
 /// Turns into an indicator while the app is starting or running.
-pub fn play_button(ui: &mut Ui, game: &str, accent: Color32, state: RunState) -> Response {
+pub fn play_button(
+    ui: &mut Ui,
+    game: &str,
+    accent: Color32,
+    state: RunState,
+    size: Vec2,
+) -> Response {
     let (text, label) = match state {
         RunState::Stopped => ("Play", format!("Play {game}")),
         RunState::Starting => ("Starting", format!("{game} is starting")),
@@ -224,7 +258,7 @@ pub fn play_button(ui: &mut Ui, game: &str, accent: Color32, state: RunState) ->
     } else {
         Sense::hover()
     };
-    let (rect, button) = ui.allocate_exact_size(vec2(156.0, STAGE_BUTTON_HEIGHT), sense);
+    let (rect, button) = ui.allocate_exact_size(size, sense);
     button.widget_info(|| WidgetInfo::labeled(Role::Button, is_button, &label));
 
     let hover = ui
@@ -288,8 +322,52 @@ fn outline(painter: &Painter, rect: Rect, corner_radius: u8, color: Color32) {
     painter.rect_stroke(rect.expand(3.0), radius, stroke, StrokeKind::Outside);
 }
 
-pub fn tile(ui: &mut Ui, game: &Game, art: &Art, selected: bool, state: RunState) -> Response {
-    let (cell, response) = ui.allocate_exact_size(TILE_CELL, Sense::click());
+/// Its picture, or else its icon or first letter on a colorful background.
+pub fn cover(ui: &Ui, area: Rect, game: &Game, art: &Art, hover: f32) {
+    let scale = area.width() / MIN_TILE_WIDTH;
+    let background = match &art.cover {
+        Some(cover) => Image::new(cover).uv(cover_uv(cover.resolution_vec2(), area.size())),
+        // The colorful part of the backdrop.
+        None => {
+            let colorful = Rect::from_min_max(pos2(0.449, 0.0), pos2(0.896, 1.0));
+            Image::new(&art.backdrop).uv(colorful)
+        }
+    };
+    background.corner_radius(14.0 * scale).paint_at(ui, area);
+    let painter = ui.painter();
+    let shine = if art.cover.is_some() { 0.0 } else { 14.0 } + hover * 22.0;
+    let shine = Color32::from_white_alpha(shine as u8);
+    painter.rect_filled(area, 14.0 * scale, shine);
+
+    if art.cover.is_some() {
+        // The picture says it all.
+    } else if let Some(icon) = &art.icon {
+        let size = (76.0 * scale).min(icon.resolution * 1.5) * (1.0 + hover * 0.08);
+        let area = Rect::from_center_size(area.center(), Vec2::splat(size));
+        Image::new(&icon.small).paint_at(ui, area);
+    } else {
+        let letter = game.name.chars().next().unwrap_or('?').to_uppercase();
+        let center = area.center();
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            letter,
+            title_font(72.0 * scale),
+            art.accent,
+        );
+    }
+}
+
+pub fn tile(
+    ui: &mut Ui,
+    game: &Game,
+    art: &Art,
+    selected: bool,
+    state: RunState,
+    width: f32,
+) -> Response {
+    let size = vec2(width, width * COVER_RATIO);
+    let (cell, response) = ui.allocate_exact_size(size + vec2(0.0, 28.0), Sense::click());
     let name = match state {
         RunState::Stopped => format!("Select {}", game.name),
         RunState::Starting => format!("Select {} (starting)", game.name),
@@ -300,42 +378,12 @@ pub fn tile(ui: &mut Ui, game: &Game, art: &Art, selected: bool, state: RunState
         return response;
     }
     let hover = ui.ctx().animate_bool(response.id, response.hovered());
-    let square = Rect::from_min_size(cell.min, Vec2::splat(TILE_SIZE));
-
-    let background = match &art.cover {
-        Some(cover) => Image::new(cover),
-        // The colorful, square part of the backdrop.
-        None => {
-            let colorful = Rect::from_min_max(pos2(0.36, 0.0), pos2(0.985, 1.0));
-            Image::new(&art.backdrop).uv(colorful)
-        }
-    };
-    background.corner_radius(14).paint_at(ui, square);
+    let area = Rect::from_min_size(cell.min, size);
+    cover(ui, area, game, art, hover);
     let painter = ui.painter();
-    let shine = if art.cover.is_some() { 0.0 } else { 14.0 } + hover * 22.0;
-    let shine = Color32::from_white_alpha(shine as u8);
-    painter.rect_filled(square, 14, shine);
-
-    if art.cover.is_some() {
-        // The picture says it all.
-    } else if let Some(icon) = &art.icon {
-        let size = 68.0_f32.min(icon.resolution * 1.5) * (1.0 + hover * 0.08);
-        let area = Rect::from_center_size(square.center(), Vec2::splat(size));
-        Image::new(&icon.small).paint_at(ui, area);
-    } else {
-        let letter = game.name.chars().next().unwrap_or('?').to_uppercase();
-        let center = square.center();
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            letter,
-            title_font(60.0),
-            art.accent,
-        );
-    }
 
     if state != RunState::Stopped {
-        let center = square.right_top() + vec2(-18.0, 18.0);
+        let center = area.right_top() + vec2(-18.0, 18.0);
         painter.circle_filled(center, 13.0, INK.gamma_multiply(0.85));
         let color = if state == RunState::Running {
             RUNNING
@@ -346,9 +394,9 @@ pub fn tile(ui: &mut Ui, game: &Game, art: &Art, selected: bool, state: RunState
     }
 
     if selected {
-        outline(painter, square, 14, art.accent);
+        outline(painter, area, 14, art.accent);
     } else if response.has_focus() {
-        outline(painter, square, 14, TEXT);
+        outline(painter, area, 14, TEXT);
     }
 
     let color = if selected || response.hovered() {
@@ -358,10 +406,10 @@ pub fn tile(ui: &mut Ui, game: &Game, art: &Art, selected: bool, state: RunState
     };
     let font = egui::FontId::proportional(14.0);
     let mut job = LayoutJob::simple_singleline(game.name.clone(), font, color);
-    job.wrap = TextWrapping::truncate_at_width(TILE_SIZE);
+    job.wrap = TextWrapping::truncate_at_width(width);
     let name = painter.layout_job(job);
     let shortened = name.elided;
-    painter.galley(square.left_bottom() + vec2(0.0, 10.0), name, color);
+    painter.galley(area.left_bottom() + vec2(0.0, 10.0), name, color);
     if shortened {
         response.on_hover_text(&game.name)
     } else {

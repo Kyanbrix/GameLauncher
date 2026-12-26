@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::files;
+use crate::{files, info::Lookup};
 
 /// A game is identified by the path of its `.exe`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub struct Game {
     /// The name of its picture in the artwork folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork: Option<String>,
+    #[serde(default, skip_serializing_if = "Lookup::is_pending")]
+    pub lookup: Lookup,
 }
 
 pub struct Library {
@@ -95,6 +97,8 @@ impl Library {
         true
     }
 
+    /// A new name is another chance for a game that was not found on IGDB.
+    ///
     /// Returns `false` if the name is blank or the game is not in the library.
     pub fn rename(&mut self, exe: &Path, name: &str) -> bool {
         let name = name.trim();
@@ -104,6 +108,9 @@ impl Library {
         let Some(game) = self.game_mut(exe) else {
             return false;
         };
+        if game.name != name && game.lookup == Lookup::NotFound {
+            game.lookup = Lookup::Pending;
+        }
         game.name = name.to_owned();
         self.sort();
         true
@@ -198,6 +205,12 @@ impl Library {
         std::mem::replace(&mut self.game_mut(exe)?.artwork, artwork)
     }
 
+    pub fn set_lookup(&mut self, exe: &Path, lookup: Lookup) {
+        if let Some(game) = self.game_mut(exe) {
+            game.lookup = lookup;
+        }
+    }
+
     pub fn save(&self) -> io::Result<()> {
         files::replace(&self.file, &serde_json::to_vec_pretty(&self.content)?)
     }
@@ -226,6 +239,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
+    use crate::info::GameInfo;
 
     fn empty_library() -> (TempDir, Library) {
         let dir = tempdir().unwrap();
@@ -444,5 +458,55 @@ mod tests {
         let doom = &library.games()[1];
         assert_eq!(doom.exe, Path::new("/2/doom.exe"));
         assert_eq!((doom.name.as_str(), doom.playtime), ("Doom", 60));
+    }
+
+    fn found(name: &str) -> Lookup {
+        Lookup::Found(Box::new(GameInfo {
+            id: 7,
+            name: name.into(),
+            released: Some(-1),
+            ..GameInfo::default()
+        }))
+    }
+
+    #[test]
+    fn information_is_saved() {
+        let (dir, mut library) = empty_library();
+        for (name, lookup) in [("Doom", found("DOOM")), ("Notes", Lookup::Declined)] {
+            library.add(game(name, name));
+            library.set_lookup(Path::new(name), lookup);
+        }
+        library.save().unwrap();
+        let (loaded, _) = Library::load(dir.path().join("data/library.json"));
+        assert_eq!(loaded.games()[0].lookup, found("DOOM"));
+        assert_eq!(loaded.games()[1].lookup, Lookup::Declined);
+    }
+
+    #[test]
+    fn lists_saved_before_lookups_existed_still_load() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("library.json");
+        let saved = r#"{"sections": [], "games": [{"name": "Doom", "exe": "/doom.exe"}]}"#;
+        fs::write(&file, saved).unwrap();
+        let (library, warning) = Library::load(file);
+        assert_eq!(warning, None);
+        assert_eq!(library.games()[0].lookup, Lookup::Pending);
+    }
+
+    #[test]
+    fn renaming_an_app_that_was_not_found_looks_it_up_again() {
+        let (_dir, mut library) = empty_library();
+        library.add(game("Doom", "doom"));
+        let exe = Path::new("doom");
+        for (lookup, name, expected) in [
+            (Lookup::NotFound, "Doom", Lookup::NotFound),
+            (Lookup::NotFound, "Doom 2", Lookup::Pending),
+            (Lookup::Declined, "Doom 3", Lookup::Declined),
+            (found("DOOM"), "Doom 4", found("DOOM")),
+        ] {
+            library.set_lookup(exe, lookup);
+            library.rename(exe, name);
+            assert_eq!(library.games()[0].lookup, expected, "{name}");
+        }
     }
 }

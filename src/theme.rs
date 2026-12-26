@@ -1,10 +1,8 @@
-//! Colors, typefaces and shared shapes.
+//! Colors and typefaces.
 
 use std::sync::Arc;
 
-use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter, Rect, Shape, vec2,
-};
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, vec2};
 
 pub const INK: Color32 = Color32::from_rgb(0x12, 0x16, 0x22);
 pub const CARD: Color32 = Color32::from_rgb(0x20, 0x27, 0x38);
@@ -23,6 +21,8 @@ pub fn title_font(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);
+    // As in Windows. The default is too short for many people.
+    ctx.options_mut(|options| options.input_options.max_double_click_delay = 0.5);
     ctx.all_styles_mut(|style| {
         style.spacing.button_padding = vec2(14.0, 6.0);
         for font in style.text_styles.values_mut() {
@@ -64,17 +64,4 @@ fn fonts() -> FontDefinitions {
         .families
         .insert(FontFamily::Name("title".into()), title_family);
     fonts
-}
-
-/// Fills a rectangle by blending between two edge colors.
-pub fn gradient(painter: &Painter, rect: Rect, from: Color32, to: Color32, sideways: bool) {
-    let mut mesh = Mesh::default();
-    let (top_right, bottom_left) = if sideways { (to, from) } else { (from, to) };
-    mesh.colored_vertex(rect.left_top(), from);
-    mesh.colored_vertex(rect.right_top(), top_right);
-    mesh.colored_vertex(rect.left_bottom(), bottom_left);
-    mesh.colored_vertex(rect.right_bottom(), to);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
-    painter.add(Shape::mesh(mesh));
 }

@@ -1,7 +1,7 @@
 //! Turns a game's icon into everything drawn for it: colors, tile and backdrop.
 //!
 //! An `.exe` has no cover art, so its icon has to carry the whole scene, unless a
-//! picture was chosen for it.
+//! picture was chosen for it or IGDB has a cover.
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -19,7 +19,7 @@ use image::{
 /// The backdrop is only a blur, so a small image stretched large is enough.
 const BACKDROP_SIZE: [u32; 2] = [192, 120];
 /// Twice the size of a tile, for sharp screens.
-const COVER_SIZE: u32 = 232;
+const COVER_SIZE: [u32; 2] = [320, 448];
 /// Where to cut a picture that has another shape: in the middle, but rather below
 /// than above, because faces and titles tend to be in the upper half.
 const CROP: Vec2 = vec2(0.5, 0.35);
@@ -27,8 +27,10 @@ const CROP: Vec2 = vec2(0.5, 0.35);
 pub struct Art {
     pub icon: Option<IconArt>,
     pub backdrop: TextureHandle,
-    /// The chosen picture, cut to fit a tile. The backdrop shows all of it.
+    /// The chosen picture or the cover from IGDB, cut to fit a tile.
     pub cover: Option<TextureHandle>,
+    /// Whether a picture was chosen. Then the backdrop shows all of it.
+    pub has_picture: bool,
     /// How much of the backdrop's brightness to show, so that text stays readable.
     pub brightness: f32,
     /// A light version of the game's color, for things with dark text on them.
@@ -36,7 +38,6 @@ pub struct Art {
 }
 
 pub struct IconArt {
-    pub large: TextureHandle,
     /// Shrunk with care: the graphics card alone would make a rough job of it.
     pub small: TextureHandle,
     /// The width of the original, in pixels.
@@ -49,10 +50,16 @@ impl Art {
         exe: &Path,
         icon: Option<&RgbaImage>,
         picture: Option<RgbImage>,
+        game_cover: Option<RgbImage>,
     ) -> Self {
         let picture = picture.map(|picture| DynamicImage::from(picture).into_rgba8());
-        let cover = picture.as_ref().map(cover);
-        let brightness = cover.as_ref().map_or(1.0, comfortable_brightness);
+        let game_cover = game_cover.map(|cover| DynamicImage::from(cover).into_rgba8());
+        let cover = picture.as_ref().or(game_cover.as_ref()).map(cover);
+        let brightness = match (&picture, &cover) {
+            (Some(_), Some(cover)) => comfortable_brightness(cover),
+            // A blur is dark enough.
+            _ => 1.0,
+        };
         let color = match cover.as_ref().or(icon) {
             Some(image) => typical_color(image).unwrap_or(Color32::from_rgb(0x70, 0x7c, 0x96)),
             None => path_color(exe),
@@ -65,14 +72,14 @@ impl Art {
         };
         Self {
             icon: icon.map(|icon| IconArt {
-                large: load("icon", icon),
                 small: load("small icon", &shrink(icon, 128)),
                 resolution: icon.width().max(icon.height()) as f32,
             }),
             backdrop: match &picture {
                 Some(picture) => load("picture", picture),
-                None => load("backdrop", &backdrop(icon, color)),
+                None => load("backdrop", &backdrop(cover.as_ref().or(icon), color)),
             },
+            has_picture: picture.is_some(),
             cover: cover.map(|cover| load("cover", &cover)),
             brightness,
             accent: accent(color),
@@ -89,17 +96,19 @@ pub fn cover_uv(image: Vec2, area: Vec2) -> Rect {
     Rect::from_min_size(corner, visible)
 }
 
-/// The same part of a picture, for a square tile.
+/// The same part of a picture, for a tile.
 fn cover(picture: &RgbaImage) -> RgbaImage {
     let (width, height) = picture.dimensions();
-    let side = width.min(height);
-    let x = (width - side) as f32 * CROP.x;
-    let y = (height - side) as f32 * CROP.y;
-    let square = imageops::crop_imm(picture, x as u32, y as u32, side, side);
-    shrink(&square.to_image(), COVER_SIZE)
+    let [tile_width, tile_height] = COVER_SIZE;
+    let part_width = width.min(height * tile_width / tile_height).max(1);
+    let part_height = height.min(width * tile_height / tile_width).max(1);
+    let x = (width - part_width) as f32 * CROP.x;
+    let y = (height - part_height) as f32 * CROP.y;
+    let part = imageops::crop_imm(picture, x as u32, y as u32, part_width, part_height);
+    shrink(&part.to_image(), tile_height)
 }
 
-fn shrink(image: &RgbaImage, limit: u32) -> RgbaImage {
+pub fn shrink(image: &RgbaImage, limit: u32) -> RgbaImage {
     let longest = image.width().max(image.height());
     if longest <= limit {
         return image.clone();
@@ -109,7 +118,7 @@ fn shrink(image: &RgbaImage, limit: u32) -> RgbaImage {
     imageops::resize(image, width, height, FilterType::Lanczos3)
 }
 
-/// The icon as a huge, soft blur on a dark shade of its own color.
+/// The icon or cover as a huge, soft blur on a dark shade of its own color.
 fn backdrop(icon: Option<&RgbaImage>, color: Color32) -> RgbaImage {
     let shade = |value: f32| {
         let hsva = Hsva::from(color);
@@ -261,12 +270,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_shows_a_square_of_the_picture() {
-        for (width, height) in [(1600, 900), (600, 900), (3, 1)] {
+    fn covers_have_the_shape_of_a_tile() {
+        for (width, height) in [(1600, 900), (600, 900), (3000, 100), (528, 748)] {
             let cover = cover(&RgbaImage::new(width, height));
-            assert_eq!(cover.width(), cover.height());
-            assert!(cover.width() <= COVER_SIZE);
+            let (width, height) = cover.dimensions();
+            assert!((width * 7).abs_diff(height * 5) <= 7, "{width} x {height}");
+            assert!(width <= COVER_SIZE[0] && height <= COVER_SIZE[1]);
         }
+        assert_eq!(cover(&RgbaImage::new(1, 1)).dimensions(), (1, 1));
     }
 
     #[test]

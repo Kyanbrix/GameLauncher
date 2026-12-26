@@ -63,9 +63,17 @@ impl App {
                 }
             }
         }
-        if apps.clicked() && !on_apps {
-            self.open_tab(Tab::Games);
+        if apps.clicked() {
+            self.page = None;
+            if !on_apps {
+                self.open_tab(Tab::Games);
+            }
         }
+    }
+
+    fn show_view(&mut self, view: View) {
+        self.view = view;
+        self.page = None;
     }
 
     /// Players do not see empty sections: there is nothing in them to play.
@@ -83,13 +91,13 @@ impl App {
         }
         let all = NavigationRow::section("All apps", self.view == View::All, false);
         if all.show(ui).clicked() {
-            self.view = View::All;
+            self.show_view(View::All);
         }
         if has_recent_games {
             let is_open = self.view == View::Recent;
             let recent = NavigationRow::section("Recently played", is_open, false);
             if recent.show(ui).clicked() {
-                self.view = View::Recent;
+                self.show_view(View::Recent);
             }
         }
         for section in sections {
@@ -97,7 +105,7 @@ impl App {
             let has_options = editable && is_open;
             let row = NavigationRow::section(&section, is_open, has_options).show(ui);
             if row.clicked() {
-                self.view = View::Section(section.clone());
+                self.show_view(View::Section(section.clone()));
             }
             if !has_options {
                 continue;

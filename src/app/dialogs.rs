@@ -9,9 +9,14 @@ use eframe::egui::{
     vec2,
 };
 
-use super::{App, View, artwork_field::ArtworkField};
+use super::{
+    App, View,
+    artwork_field::ArtworkField,
+    key_form::KeyForm,
+    match_field::{MatchChange, MatchField},
+};
 use crate::{
-    art::Art,
+    igdb::Request,
     library::Game,
     password_form::{Outcome, PasswordForm},
     theme::{BUTTON_HEIGHT, INK, MUTED, PROBLEM, TEXT, title_font},
@@ -20,9 +25,12 @@ use crate::{
 pub enum Dialog {
     EditGame {
         exe: PathBuf,
+        /// The name when the dialog was opened.
+        old_name: String,
         name: NameField,
         section: Option<String>,
         artwork: ArtworkField,
+        game_match: MatchField,
     },
     RemoveGame(Game),
     EditSection {
@@ -33,6 +41,7 @@ pub enum Dialog {
     },
     DeleteSection(String),
     ChangePassword(PasswordForm),
+    IgdbKey(KeyForm),
 }
 
 pub struct NameField {
@@ -42,7 +51,7 @@ pub struct NameField {
 
 /// What the user chose in a dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
+pub enum Choice {
     Confirm,
     Cancel,
 }
@@ -51,9 +60,11 @@ impl Dialog {
     pub fn edit_game(game: &Game) -> Self {
         Self::EditGame {
             exe: game.exe.clone(),
+            old_name: game.name.clone(),
             name: NameField::new(&game.name),
             section: game.section.clone(),
             artwork: ArtworkField::default(),
+            game_match: MatchField::new(&game.name),
         }
     }
 
@@ -82,17 +93,42 @@ impl App {
         let stays_open = match &mut dialog {
             Dialog::EditGame {
                 exe,
+                old_name,
                 name,
                 section,
                 artwork,
+                game_match,
             } => {
                 let art = self.art.get(exe).unwrap_or(&self.empty_art);
                 let sections = self.library.sections();
-                let choice = edit_game(ctx, name, section, sections, artwork, art);
+                let game = self.library.games().iter().find(|g| g.exe == *exe);
+                let lookup = game.map(|game| game.lookup.clone()).unwrap_or_default();
+                let has_key = self.lookups.is_some();
+                let mut search = None;
+                let choice = edit_game(ctx, name, |ui| {
+                    artwork.show(ui, art);
+                    ui.add_space(8.0);
+                    search = game_match.show(ui, &lookup, has_key);
+                    ui.add_space(8.0);
+                    section_field(ui, section, sections);
+                });
+                if let Some(text) = search {
+                    self.request(Request::Search(text));
+                }
                 if choice == Some(Choice::Confirm) {
-                    self.library.rename(exe, &name.text);
+                    // IGDB may have changed the name in the meantime.
+                    let is_renamed = *old_name != name.text.trim();
+                    if is_renamed {
+                        self.library.rename(exe, &name.text);
+                    }
                     self.library.move_to_section(exe, section.as_deref());
                     self.save_with_artwork(ctx, exe, &artwork.change);
+                    match std::mem::take(&mut game_match.change) {
+                        MatchChange::Keep if is_renamed => self.look_up_exe(exe),
+                        MatchChange::Keep => {}
+                        MatchChange::Decline => self.decline_match(exe),
+                        MatchChange::Use(info) => self.set_info(exe, *info, !is_renamed),
+                    }
                 }
                 choice.is_none()
             }
@@ -102,14 +138,21 @@ impl App {
                     "The app itself stays on your PC. Its playtime and picture are deleted here.";
                 let choice = confirm(ctx, &title, hint, "Remove app");
                 if choice == Some(Choice::Confirm) {
+                    // Its information can have arrived after the dialog was opened.
+                    let info = self.library.games().iter().find(|g| g.exe == game.exe);
+                    let info = info.and_then(|game| game.lookup.info()).cloned();
                     self.library.remove(&game.exe);
                     self.art.remove(&game.exe);
+                    self.page = None;
                     self.leave_hidden_view();
                     self.report(format!("Removed {}.", game.name));
-                    if self.save()
-                        && let Some(picture) = &game.artwork
-                    {
-                        self.artwork.delete(picture);
+                    if self.save() {
+                        if let Some(picture) = &game.artwork {
+                            self.artwork.delete(picture);
+                        }
+                        if let Some(info) = &info {
+                            self.delete_unused_pictures(info);
+                        }
                     }
                 }
                 choice.is_none()
@@ -153,6 +196,14 @@ impl App {
                 }
                 modal.inner.is_none() && !modal.should_close()
             }
+            Dialog::IgdbKey(form) => {
+                let modal = modal(ctx, |ui| form.show(ui));
+                let choice = choice(&modal);
+                if choice == Some(Choice::Confirm) {
+                    self.save_key(form.result());
+                }
+                choice.is_none()
+            }
         };
         if stays_open {
             self.dialog = Some(dialog);
@@ -163,10 +214,7 @@ impl App {
 fn edit_game(
     ctx: &egui::Context,
     name: &mut NameField,
-    section: &mut Option<String>,
-    sections: &[String],
-    artwork: &mut ArtworkField,
-    art: &Art,
+    other_fields: impl FnOnce(&mut Ui),
 ) -> Option<Choice> {
     let modal = modal(ctx, |ui| {
         title(ui, "Edit app");
@@ -176,34 +224,35 @@ fn edit_game(
         let fields = ScrollArea::vertical().max_height(height).show(ui, |ui| {
             let submitted = name.show(ui);
             ui.add_space(8.0);
-            artwork.show(ui, art);
-
-            ui.add_space(8.0);
-            ui.label("Section");
-            if sections.is_empty() {
-                let hint = "Use Add section on the left to create one.";
-                ui.label(RichText::new(hint).color(MUTED));
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    if section_choice(ui, "None", "No section", section.is_none()).clicked() {
-                        *section = None;
-                    }
-                    for name in sections {
-                        let chosen = section.as_ref() == Some(name);
-                        let label = format!("Section {name}");
-                        if section_choice(ui, name, &label, chosen).clicked() {
-                            *section = Some(name.clone());
-                        }
-                    }
-                });
-            }
+            other_fields(ui);
             submitted
         });
         let submitted = fields.inner;
         buttons(ui, "Save changes", TEXT, name.is_filled(), submitted)
     });
     choice(&modal)
+}
+
+fn section_field(ui: &mut Ui, section: &mut Option<String>, sections: &[String]) {
+    ui.label("Section");
+    if sections.is_empty() {
+        let hint = "Use Add section on the left to create one.";
+        ui.label(RichText::new(hint).color(MUTED));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        if choice_button(ui, "None", "No section", section.is_none()).clicked() {
+            *section = None;
+        }
+        for name in sections {
+            let chosen = section.as_ref() == Some(name);
+            let label = format!("Section {name}");
+            if choice_button(ui, name, &label, chosen).clicked() {
+                *section = Some(name.clone());
+            }
+        }
+    });
 }
 
 fn edit_section(
@@ -257,11 +306,11 @@ fn choice(modal: &ModalResponse<Option<Choice>>) -> Option<Choice> {
         .or_else(|| modal.should_close().then_some(Choice::Cancel))
 }
 
-fn title(ui: &mut Ui, text: &str) {
+pub fn title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(title_font(26.0)));
 }
 
-fn buttons(
+pub fn buttons(
     ui: &mut Ui,
     action: &str,
     color: Color32,
@@ -283,7 +332,7 @@ fn buttons(
     .inner
 }
 
-fn section_choice(ui: &mut Ui, text: &str, label: &str, chosen: bool) -> Response {
+pub fn choice_button(ui: &mut Ui, text: &str, label: &str, chosen: bool) -> Response {
     let mut button = Button::new(RichText::new(text).color(if chosen { INK } else { TEXT }));
     if chosen {
         button = button.fill(TEXT);
