@@ -14,6 +14,8 @@ mod widgets;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
+    num::NonZero,
+    panic::resume_unwind,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -105,6 +107,15 @@ pub struct App {
     running: HashSet<PathBuf>,
     /// The game that was just started, and since when the user has been waiting.
     starting: Option<(Game, Option<f64>)>,
+    stopping: Option<Stopping>,
+}
+
+/// An app that is being forced to quit.
+struct Stopping {
+    name: String,
+    identity: String,
+    /// Delivers whether it worked.
+    outcome: Receiver<bool>,
 }
 
 /// Which games are on the shelf.
@@ -145,6 +156,31 @@ fn load_art(
     Art::new(ctx, &game.exe, icon.as_ref(), picture, cover)
 }
 
+/// Uses all processor cores, because decoding and blurring pictures takes long.
+fn load_all_art(
+    ctx: &egui::Context,
+    artwork: &ArtworkFolder,
+    game_pictures: &ArtworkFolder,
+    games: &[Game],
+) -> HashMap<PathBuf, Art> {
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let load = |game: &Game| {
+        let art = load_art(ctx, artwork, game_pictures, game);
+        (game.exe.clone(), art)
+    };
+    thread::scope(|scope| {
+        let chunks = games.chunks(games.len().div_ceil(threads).max(1));
+        let workers: Vec<_> = chunks
+            .map(|games| scope.spawn(move || games.iter().map(load).collect::<Vec<_>>()))
+            .collect();
+        let loaded = workers.into_iter().flat_map(|worker| {
+            let art = worker.join();
+            art.unwrap_or_else(|panic| resume_unwind(panic))
+        });
+        loaded.collect()
+    })
+}
+
 fn starting_text(game: &Game) -> String {
     format!("Starting {}…", game.name)
 }
@@ -156,6 +192,7 @@ struct Status {
 
 enum Action {
     Play,
+    Stop,
     Edit,
     Remove,
 }
@@ -166,13 +203,7 @@ impl App {
         let (library, warning) = Library::load(data_folder.join("library.json"));
         let artwork = ArtworkFolder::new(data_folder.join("artwork"));
         let game_pictures = ArtworkFolder::new(data_folder.join("igdb"));
-        let games = library.games().iter();
-        let art = games
-            .map(|game| {
-                let art = load_art(ctx, &artwork, &game_pictures, game);
-                (game.exe.clone(), art)
-            })
-            .collect();
+        let art = load_all_art(ctx, &artwork, &game_pictures, library.games());
         let mut app = Self {
             ctx: ctx.clone(),
             library,
@@ -202,6 +233,7 @@ impl App {
             playtime_saved_at: 0,
             running: HashSet::new(),
             starting: None,
+            stopping: None,
         };
         if let Some(warning) = warning {
             app.report_problem(warning);
@@ -549,9 +581,46 @@ impl App {
         }
     }
 
+    fn stop(&mut self, game: &Game) {
+        if self.stopping.is_some() || !self.running.contains(&game.exe) {
+            return;
+        }
+        let identity = running::identity(&game.exe);
+        self.stopping = Some(Stopping {
+            name: game.name.clone(),
+            outcome: running::stop(&self.ctx, identity.clone()),
+            identity,
+        });
+    }
+
+    fn receive_stopped(&mut self) {
+        let Some(stopping) = &self.stopping else {
+            return;
+        };
+        let has_stopped = match stopping.outcome.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            outcome => outcome.unwrap_or(false),
+        };
+        let Some(Stopping { name, identity, .. }) = self.stopping.take() else {
+            return;
+        };
+        if has_stopped {
+            // Offers Play right away, before the next look at the processes.
+            let mut programs = self.programs.clone();
+            programs.remove(&identity);
+            let time = playtime::now();
+            self.observe(Observation { time, programs });
+        } else {
+            self.report_problem(format!(
+                "{name} could not be stopped. It may be running as administrator."
+            ));
+        }
+    }
+
     fn perform(&mut self, action: Action, game: &Game) {
         match action {
             Action::Play => self.play(game),
+            Action::Stop => self.stop(game),
             Action::Edit => self.dialog = Some(Dialog::edit_game(game)),
             Action::Remove => self.dialog = Some(Dialog::RemoveGame(game.clone())),
         }
@@ -651,22 +720,40 @@ impl App {
             .unwrap_or(&self.empty_art)
     }
 
-    fn paint_backdrop(&self, ui: &Ui) {
+    fn load_scene_picture(&mut self) {
+        let Some(game) = self.page_game().or(self.selected_game()) else {
+            return;
+        };
+        let (exe, name) = (game.exe.clone(), game.artwork.clone());
+        if let Some(art) = self.art.get_mut(&exe)
+            && art.has_picture
+            && art.picture.is_none()
+        {
+            let picture = name.and_then(|name| self.artwork.load(&name));
+            art.load_picture(&self.ctx, picture.as_ref());
+        }
+    }
+
+    fn paint_backdrop(&mut self, ui: &Ui) {
+        self.load_scene_picture();
         let rect = ui.max_rect();
         let painter = ui.painter();
         painter.rect_filled(rect, 0, INK);
         let scene = self.scene().backdrop.id();
-        for art in self.art.values().chain([&self.empty_art]) {
+        for art in self.art.values_mut().chain([&mut self.empty_art]) {
             let id = Id::unique(("backdrop", art.backdrop.id()));
             let shown = art.backdrop.id() == scene;
             let opacity = ui.ctx().animate_bool_with_time(id, shown, 0.3);
             if opacity > 0.0 {
-                let mut image = Image::new(&art.backdrop);
+                let backdrop = art.picture.as_ref().unwrap_or(&art.backdrop);
+                let mut image = Image::new(backdrop);
                 if art.has_picture {
-                    image = image.uv(cover_uv(art.backdrop.resolution_vec2(), rect.size()));
+                    image = image.uv(cover_uv(backdrop.resolution_vec2(), rect.size()));
                 }
                 let shade = Color32::from_gray((art.brightness * 255.0) as u8);
                 image.tint(shade.gamma_multiply(opacity)).paint_at(ui, rect);
+            } else if !shown {
+                art.picture = None;
             }
         }
 
@@ -822,6 +909,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_picked_games(ctx);
         self.receive_observations();
+        self.receive_stopped();
         self.receive_replies();
         self.receive_page_pictures();
         self.expire_starting(ctx);

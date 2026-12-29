@@ -16,7 +16,7 @@ use image::{DynamicImage, RgbaImage};
 
 use super::{
     Action, App, Tab,
-    widgets::{PLAY_BUTTON_HEIGHT, cover, play_button},
+    widgets::{PLAY_BUTTON_HEIGHT, RunState, cover, play_button},
 };
 use crate::{
     art::{cover_uv, shrink},
@@ -24,7 +24,7 @@ use crate::{
     igdb::picture_file,
     info::{GameInfo, Lookup},
     library::Game,
-    playtime,
+    playtime, running,
     theme::{BUTTON_HEIGHT, INK, MUTED, TEXT, title_font},
 };
 
@@ -353,7 +353,23 @@ impl App {
         if play_button(ui, &game.name, self.scene().accent, state, size).clicked() {
             action = Some(Action::Play);
         }
-        let is_running = self.running.contains(&game.exe);
+        let is_running = state == RunState::Running;
+        if is_running {
+            let identity = running::identity(&game.exe);
+            let stopping = self.stopping.as_ref();
+            let text = if stopping.is_some_and(|s| s.identity == identity) {
+                "Stopping…"
+            } else {
+                "Stop"
+            };
+            let size = vec2(width, BUTTON_HEIGHT);
+            let stop = ui.add_enabled_ui(stopping.is_none(), |ui| {
+                ui.add_sized(size, Button::new(text))
+            });
+            if stop.inner.clicked() {
+                action = Some(Action::Stop);
+            }
+        }
         let playtime = playtime::describe(game, is_running, playtime::now());
         let playtime = RichText::new(playtime)
             .font(FontId::proportional(16.0))

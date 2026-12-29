@@ -796,6 +796,58 @@ fn the_indicator_rests_while_you_play() {
     assert!(delay(&harness) >= Duration::from_secs(1));
 }
 
+/// Waits until the app was looked for among the real processes, where it is not.
+fn wait_until_stopped(harness: &mut Harness<'_, App>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while harness.state().stopping.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    harness.run_steps(3);
+}
+
+#[test]
+fn a_running_app_can_be_stopped() {
+    let (_dir, mut harness) = launcher(&["Doom", "Quake"]);
+    open_page(&mut harness, "Doom");
+    assert!(!is_shown(&harness, "Stop"));
+    set_running(&mut harness, &["Doom", "Quake"]);
+    harness.run_steps(3);
+    let running = harness.get_by_label("Doom is running").rect();
+    assert!(harness.get_by_label("Stop").rect().top() >= running.bottom());
+
+    harness.get_by_label("Stop").click();
+    harness.run_steps(3);
+    wait_until_stopped(&mut harness);
+
+    assert!(is_shown(&harness, "Play Doom"));
+    assert!(!is_shown(&harness, "Stop"));
+    assert!(harness.state().running.contains(&exe("Quake")));
+}
+
+#[test]
+fn an_app_that_cannot_be_stopped_is_explained() {
+    let (_dir, mut harness) = launcher(&["Doom"]);
+    open_page(&mut harness, "Doom");
+    set_running(&mut harness, &["Doom"]);
+    let (sender, outcome) = mpsc::channel();
+    harness.state_mut().stopping = Some(Stopping {
+        name: "Doom".into(),
+        identity: running::identity(&exe("Doom")),
+        outcome,
+    });
+    harness.run_steps(3);
+    assert!(is_shown(&harness, "Stopping…"));
+
+    sender.send(false).unwrap();
+    harness.run_steps(3);
+
+    let problem = "Doom could not be stopped. It may be running as administrator.";
+    assert!(is_shown(&harness, problem));
+    assert!(is_shown(&harness, "Stop"));
+}
+
 fn saved_game(dir: &TempDir, name: &str) -> Game {
     let library = saved_library(dir);
     let game = library.games().iter().find(|game| game.name == name);
@@ -971,6 +1023,22 @@ fn saving_other_changes_or_the_same_picture_keeps_it() {
     click(&mut harness, "Save changes");
     assert_eq!(stored_pictures(&dir), 1);
     assert!(has_cover(&open(&dir), "Doom"));
+}
+
+#[test]
+fn only_the_picture_behind_the_window_is_in_memory() {
+    let (_dir, mut harness) = with_picture();
+    let is_loaded = |harness: &Harness<'_, App>| {
+        let art = &harness.state().art[&exe("Doom")];
+        assert!(art.has_picture);
+        art.picture.is_some()
+    };
+    assert!(is_loaded(&harness));
+    add(&mut harness, &["/nowhere/Quake.exe"]);
+    harness.run_steps(20);
+    assert!(!is_loaded(&harness));
+    open_page(&mut harness, "Doom");
+    assert!(is_loaded(&harness));
 }
 
 #[test]

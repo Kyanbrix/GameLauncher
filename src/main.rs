@@ -19,10 +19,32 @@ mod running;
 mod theme;
 mod updates;
 
+use std::sync::Arc;
+
 use directories::ProjectDirs;
-use eframe::{NativeOptions, egui::ViewportBuilder, icon_data::from_png_bytes};
+use eframe::{
+    NativeOptions,
+    egui::ViewportBuilder,
+    egui_wgpu::{WgpuConfiguration, WgpuSetup},
+    icon_data::from_png_bytes,
+    wgpu::MemoryHints,
+};
 
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
+
+/// The launcher draws little, so it leaves the memory to the games.
+fn frugal_graphics() -> WgpuConfiguration {
+    let mut graphics = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut graphics.wgpu_setup {
+        let describe = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut device = describe(adapter);
+            device.memory_hints = MemoryHints::MemoryUsage;
+            device
+        });
+    }
+    graphics
+}
 
 fn main() -> eframe::Result {
     let options = NativeOptions {
@@ -31,6 +53,7 @@ fn main() -> eframe::Result {
             .with_icon(from_png_bytes(ICON).expect("the icon is a valid picture"))
             .with_inner_size([1200.0, 720.0])
             .with_min_inner_size(app::MIN_WINDOW_SIZE),
+        wgpu_options: frugal_graphics(),
         ..Default::default()
     };
     eframe::run_native(

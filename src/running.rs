@@ -18,6 +18,9 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, Updat
 use crate::{playtime, updates};
 
 const INTERVAL: Duration = Duration::from_secs(2);
+/// How often to try to stop a program, and how long to wait after each time.
+const STOP_ATTEMPTS: usize = 10;
+const STOP_PAUSE: Duration = Duration::from_millis(300);
 pub const HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// The identities of all running Windows programs, and when they started.
@@ -72,6 +75,40 @@ pub fn watch(ctx: &egui::Context) -> Receiver<Observation> {
         }
     });
     receiver
+}
+
+/// Forces all processes of a program to quit. The receiver gets whether they are gone.
+pub fn stop(ctx: &egui::Context, identity: String) -> Receiver<bool> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        // Sending only fails when the launcher is already closing.
+        let _ = sender.send(kill_all(&identity));
+        ctx.request_repaint();
+    });
+    receiver
+}
+
+/// Looks again after each attempt, because processes take a moment to end and
+/// some apps start a new one when another is gone.
+fn kill_all(identity: &str) -> bool {
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    for _ in 0..STOP_ATTEMPTS {
+        let mut found = programs(&mut system);
+        found.retain(|(_, path, _)| path == identity);
+        if found.is_empty() {
+            return true;
+        }
+        for (pid, ..) in found {
+            if let Some(process) = system.process(pid) {
+                process.kill();
+            }
+        }
+        thread::sleep(STOP_PAUSE);
+    }
+    false
 }
 
 /// The running Windows programs, and when each started.
@@ -206,8 +243,8 @@ mod tests {
             crate::launch::launch(&exe).unwrap();
             let (pid, start) = find(true).unwrap();
             assert!(playtime::now().abs_diff(start) < 20, "{start}");
-            let system = System::new_all().unwrap();
-            system.process(pid).unwrap().kill();
+            assert!(System::new_all().unwrap().process(pid).is_some());
+            assert!(kill_all(&identity(&exe)));
             find(false);
         }
     }

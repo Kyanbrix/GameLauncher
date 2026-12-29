@@ -26,7 +26,11 @@ const CROP: Vec2 = vec2(0.5, 0.35);
 
 pub struct Art {
     pub icon: Option<IconArt>,
+    /// A blur, or the cover of a chosen picture.
     pub backdrop: TextureHandle,
+    /// All of the chosen picture. It takes up a lot of memory, so it is only here
+    /// while it is behind the window.
+    pub picture: Option<TextureHandle>,
     /// The chosen picture or the cover from IGDB, cut to fit a tile.
     pub cover: Option<TextureHandle>,
     /// Whether a picture was chosen. Then the backdrop shows all of it.
@@ -70,20 +74,34 @@ impl Art {
             let name = format!("{kind} {}", exe.display());
             ctx.load_texture(name, image, TextureOptions::LINEAR)
         };
+        let cover_texture = cover.as_ref().map(|cover| load("cover", cover));
         Self {
             icon: icon.map(|icon| IconArt {
                 small: load("small icon", &shrink(icon, 128)),
                 resolution: icon.width().max(icon.height()) as f32,
             }),
-            backdrop: match &picture {
-                Some(picture) => load("picture", picture),
-                None => load("backdrop", &backdrop(cover.as_ref().or(icon), color)),
+            backdrop: match &cover_texture {
+                Some(cover) if picture.is_some() => cover.clone(),
+                _ => load("backdrop", &backdrop(cover.as_ref().or(icon), color)),
             },
+            picture: None,
             has_picture: picture.is_some(),
-            cover: cover.map(|cover| load("cover", &cover)),
+            cover: cover_texture,
             brightness,
             accent: accent(color),
         }
+    }
+
+    /// If the picture cannot be read anymore, its cover takes its place.
+    pub fn load_picture(&mut self, ctx: &egui::Context, picture: Option<&RgbImage>) {
+        self.picture = Some(match picture {
+            Some(picture) => {
+                let size = [picture.width() as usize, picture.height() as usize];
+                let image = ColorImage::from_rgb(size, picture.as_raw());
+                ctx.load_texture("picture", image, TextureOptions::LINEAR)
+            }
+            None => self.backdrop.clone(),
+        });
     }
 }
 
